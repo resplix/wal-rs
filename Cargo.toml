@@ -1,0 +1,17 @@
+[package]
+name = "wal-rs"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["crc32c"]          # Default CRC32C
+crc32c = ["dep:crc32c"]       # Castagnoli (recommended)
+legacy-crc32 = ["dep:crc"]    # Ethernet CRC32 (optional)
+
+[dependencies]
+crc32c = { version = "0.6", optional = true }
+crc = { version = "3", optional = true }
+thiserror = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
