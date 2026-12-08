@@ -2,6 +2,10 @@
 name = "wal-rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.97.2"
+description = "A segmented binary Write-Ahead Log for Rust storage engines, CDC pipelines, and streaming infrastructure."
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/resplix/wal-rs"
 
 [features]
 default = ["crc32c"]          # Default CRC32C
