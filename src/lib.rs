@@ -7,6 +7,10 @@
 pub mod checksum;
 pub mod error;
 pub mod frame;
+pub mod manifest;
+pub mod reader;
 
 pub use error::WalError;
 pub use frame::{Frame, HEADER_LEN, MAGIC, MAX_PAYLOAD_LEN};
+pub use manifest::Manifest;
+pub use reader::{scan_segment, RecoveryVerdict, Scanner};
