@@ -19,6 +19,23 @@ pub struct Segment {
     poisoned: bool,
 }
 
+/// Result of a single frame append. Distinguishes "all bytes accepted"
+/// from "some bytes accepted, then failure" - the latter poisons the
+/// segment and leaves a torn frame at the tail.
+#[derive(Debug)]
+pub enum FrameAppend {
+    /// All bytes of the frame were handed to the OS.
+    Complete { start_offset: u64 },
+    /// A write error occurred after `bytes_written` bytes landed.
+    /// The segment is now poisoned; `start_offset` is where the torn
+    /// frame began, so recovery knows where to truncate.
+    Partial {
+        start_offset: u64,
+        bytes_written: usize,
+        source: std::io::Error,
+    },
+}
+
 impl Segment {
     pub fn create(path: impl AsRef<Path>) -> Result<Self, WalError> {
         let path = path.as_ref().to_path_buf();
@@ -58,41 +75,44 @@ impl Segment {
     /// On PartialWrite, the segment is poisoned and `next_offset` is
     /// left at the last known-good boundary (the start of the torn
     /// frame), so recovery can find it.
-    pub fn append_frame(&mut self, frame: &Frame) -> Result<u64, WalError> {
-        if self.poisoned {
-            return Err(WalError::Poisoned {
-                reason: "segment poisoned by prior partial write".into(),
-            });
-        }
-
-        let start = self.next_offset;
-        let mut buf = Vec::with_capacity(frame.encoded_len());
-        frame.encode_into(&mut buf);
-
-        // Track partial progress so we know how much landed.
-        let mut written = 0usize;
-        while written < buf.len() {
-            match self.file.write(&buf[written..]) {
-                Ok(0) => {
-                    self.poisoned = true;
-                    return Err(WalError::Io(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "write returned 0",
-                    )));
-                }
-                Ok(n) => written += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(WalError::Io(e));
-                }
-            }
-        }
-
-        self.next_offset = start + buf.len() as u64;
-        Ok(start)
+pub fn append_frame(&mut self, frame: &Frame) -> Result<FrameAppend, WalError> {
+    if self.poisoned {
+        return Err(WalError::Poisoned {
+            reason: "segment poisoned by prior partial write".into(),
+        });
     }
 
+    let start = self.next_offset;
+    let mut buf = Vec::with_capacity(frame.encoded_len());
+    frame.encode_into(&mut buf);
+
+    let mut written = 0usize;
+    while written < buf.len() {
+        match self.file.write(&buf[written..]) {
+            Ok(0) => {
+                self.poisoned = true;
+                return Ok(FrameAppend::Partial {
+                    start_offset: start,
+                    bytes_written: written,
+                    source: io::Error::new(io::ErrorKind::WriteZero, "write returned 0"),
+                });
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                self.poisoned = true;
+                return Ok(FrameAppend::Partial {
+                    start_offset: start,
+                    bytes_written: written,
+                    source: e,
+                });
+            }
+        }
+    }
+
+    self.next_offset = start + buf.len() as u64;
+    Ok(FrameAppend::Complete { start_offset: start })
+}
     /// Sync this segment. On error, poison the segment.
     pub fn sync(&mut self) -> Result<(), WalError> {
         if let Err(e) = sync::fdatasync(&self.file) {
