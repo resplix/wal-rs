@@ -17,6 +17,19 @@ pub fn frame_crc(seq_id: u64, payload_len: u32, payload: &[u8]) -> u32 {
     crc
 }
 
+/// Bare CRC32C over arbitrary bytes. Used by manifest and other
+/// non-frame callers. Does not include seq_id or length prefixing.
+pub fn crc32c_bare(bytes: &[u8]) -> u32 {
+    #[cfg(feature = "crc32c")]
+    { crc32c::crc32c(bytes) }
+    #[cfg(all(feature = "legacy-crc32", not(feature = "crc32c")))]
+    {
+        use crc::{Crc, CRC_32_ISCSI};
+        const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
+        CRC32.checksum(bytes)
+    }
+}
+
 /// Incremental CRC32C append. `crc32c` crate only exposes
 /// one-shot in 0.6, so we chain by re-encoding. Once we care about
 /// zero-copy streaming we can swap to `crc32c::crc32c_append` if the
