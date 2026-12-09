@@ -11,10 +11,12 @@ pub mod manifest;
 pub mod reader;
 pub mod segment;
 pub mod sync;
+pub mod recovery;
 
 pub use error::WalError;
 pub use frame::{Frame, HEADER_LEN, MAGIC, MAX_PAYLOAD_LEN};
 pub use manifest::Manifest;
-pub use reader::{scan_segment, recover_and_open, RecoveryVerdict, Scanner};
+pub use reader::{scan_segment, RecoveryVerdict, Scanner};
+pub use recovery::recover_and_open;
 pub use segment::Segment;
 pub use sync::{fdatasync, fsync};

@@ -37,7 +37,7 @@ impl Writer {
         let manifest = Manifest::open_or_create(&man_path)?;
 
         let (current, next_seq) = if seg_path.exists() {
-            let (seg, last_seq) = crate::reader::recover_and_open(&seg_path, &manifest)?;
+            let (seg, last_seq) = crate::recovery::recover_and_open(&seg_path, &manifest)?;
             (seg, last_seq.map(|s| s + 1).unwrap_or(0))
         } else {
             (Segment::create(&seg_path)?, 0)
