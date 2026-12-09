@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::error::WalError;
 use crate::frame::Frame;
 use crate::manifest::Manifest;
-use crate::segment::Segment;
+use crate::segment::{Segment,FrameAppend};
 
 #[derive(Debug)]
 pub enum AppendOutcome {
@@ -55,26 +55,24 @@ impl Writer {
     pub fn next_sequence_id(&self) -> u64 { self.next_seq }
 
     /// Append a frame. Does not sync. Use `sync()` to make it durable.
-    pub fn append(&mut self, payload: Vec<u8>) -> Result<AppendOutcome, WalError> {
-        if self.poisoned {
-            return Err(WalError::Poisoned {
-                reason: "writer poisoned by prior failure".into(),
-            });
+pub fn append(&mut self, payload: Vec<u8>) -> Result<AppendOutcome, WalError> {
+    if self.poisoned {
+        return Err(WalError::Poisoned {
+            reason: "writer poisoned by prior failure".into(),
+        });
+    }
+    let frame = Frame::new(self.next_seq, payload)?;
+    match self.current.append_frame(&frame)? {
+        FrameAppend::Complete { .. } => {
+            self.next_seq += 1;
+            Ok(AppendOutcome::WrittenNotSynced)
         }
-        let frame = Frame::new(self.next_seq, payload)?;
-        match self.current.append_frame(&frame) {
-            Ok(_) => {
-                self.next_seq += 1;
-                Ok(AppendOutcome::WrittenNotSynced)
-            }
-            Err(e) => {
-                self.poisoned = true;
-                let bytes = 0; // Segment::append_frame doesn't expose it yet; refine later.
-                Ok(AppendOutcome::PartialWrite { bytes_written: bytes })
-            }
+        FrameAppend::Partial { bytes_written, .. } => {
+            self.poisoned = true;
+            Ok(AppendOutcome::PartialWrite { bytes_written })
         }
     }
-
+}
     /// Make everything appended so far durable. Enforces the ordering:
     /// segment fdatasync → manifest update → manifest fdatasync.
     pub fn sync(&mut self) -> Result<AppendOutcome, WalError> {
