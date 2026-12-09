@@ -15,11 +15,13 @@ pub const MANIFEST_MAGIC: u32 = 0x5253_4D4E; // "RSMN"
 pub const MANIFEST_VERSION: u32 = 1;
 pub const MANIFEST_LEN: usize = 20;
 
+#[derive(Debug)]
 pub struct Manifest {
     path: PathBuf,
     file: File,
     durable_end: u64,
 }
+
 
 impl Manifest {
     /// Open or create the manifest at `path`. On open, read the existing
