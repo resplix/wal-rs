@@ -15,6 +15,26 @@ pub enum WalError {
         computed: u32,
     },
 
+    #[error("sequence gap: expected seq {expected}, found seq {found} at offset {offset}")]
+    SequenceGap {
+        expected: u64,
+        found: u64,
+        offset: u64,
+    },
+
+    #[error("manifest corrupt: {reason}")]
+    ManifestCorrupt { reason: String },
+
+    #[error("mid-log corruption at offset {offset} (seq {seq_id}); durable watermark is {durable_end}. Refusing to recover.")]
+    MidLogCorruption {
+        offset: u64,
+        seq_id: u64,
+        durable_end: u64,
+    },
+
+    #[error("WAL poisoned: {reason}")]
+    Poisoned { reason: String },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
