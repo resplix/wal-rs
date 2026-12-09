@@ -11,6 +11,7 @@ use std::path::Path;
 use crate::error::WalError;
 use crate::frame::Frame;
 use crate::manifest::Manifest;
+use crate::segment::Segment;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryVerdict {
@@ -110,4 +111,33 @@ pub fn scan_segment(
     let mut file = File::open(segment_path)?;
     let mut scanner = Scanner::new(&mut file, manifest);
     scanner.scan()
+}
+
+/// Recover a segment against a manifest and open it for appending.
+///
+/// - Clean: open at EOF.
+/// - TornTail: truncate to last good offset, open there.
+/// - MidLogCorruption: return Err — caller must not proceed.
+pub fn recover_and_open(
+    path: &Path,
+    manifest: &Manifest,
+) -> Result<(Segment, Option<u64>), WalError> {
+    let mut file = File::open(path)?;
+    let mut scanner = Scanner::new(&mut file, manifest);
+    match scanner.scan()? {
+        RecoveryVerdict::Clean { last_seq, .. } => {
+            drop(file);
+            let seg = Segment::open(path)?;
+            Ok((seg, last_seq))
+        }
+        RecoveryVerdict::TornTail { truncate_at, last_seq } => {
+            drop(file);
+            let mut seg = Segment::open(path)?;
+            seg.set_next_offset(truncate_at)?;
+            Ok((seg, last_seq))
+        }
+        RecoveryVerdict::MidLogCorruption { offset, seq_id, durable_end } => {
+            Err(WalError::MidLogCorruption { offset, seq_id: seq_id.unwrap_or(0), durable_end })
+        }
+    }
 }
