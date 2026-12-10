@@ -2,6 +2,13 @@
 
 A segmented, append-only write-ahead log for Rust storage and streaming applications. Use it to persist checkpoint records and replay them in sequence order.
 
+## Installation
+
+```toml
+[dependencies]
+wal_rs = { package = "resplix-wal-rs", version = "0.1" }
+```
+
 ## Append, commit, and replay
 
 ```no_run
@@ -90,7 +97,7 @@ requires ordinary crash recovery.
 
 ## Validation
 
-Run `cargo test --all-features` and `cargo clippy --all-targets --all-features -- -D warnings`. Use a local filesystem whose file and metadata sync operations meet the durability assumptions described in the contract. Filesystem power-loss validation and Rust/Go wire compatibility remain release work.
+Run `cargo test --all-features` and `cargo clippy --all-targets --all-features -- -D warnings`. Use a local filesystem whose file and metadata sync operations meet the durability assumptions described in the contract. Filesystem power-loss validation and Rust/Go wire compatibility remain open for 1.0. See the [release guide](docs/releasing.md).
 
 ## License
 
