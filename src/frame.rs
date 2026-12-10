@@ -148,12 +148,7 @@ pub(crate) fn validate_payload_len(size: usize) -> Result<(), WalError> {
 fn reserve_payload(payload: &mut Vec<u8>, size: usize) -> io::Result<()> {
     payload
         .try_reserve_exact(size.saturating_sub(payload.len()))
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "cannot allocate WAL frame payload buffer",
-            )
-        })
+        .map_err(|_| io::ErrorKind::OutOfMemory.into())
 }
 
 fn incomplete_frame() -> WalError {
