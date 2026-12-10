@@ -204,6 +204,56 @@ fn manifest_publication_failure_preserves_the_in_memory_watermark_and_poisons() 
     assert_eq!(writer.next_sequence_id(), 2);
 }
 
+#[test]
+fn a_lower_payload_limit_preserves_existing_records() {
+    let dir = TempDir::new().unwrap();
+    {
+        let mut writer = Writer::open(dir.path()).unwrap();
+        append(&mut writer, b"existing");
+        commit(&mut writer);
+    }
+
+    let mut writer = Writer::open_with_options(
+        dir.path(),
+        WriterOptions {
+            max_payload_bytes: 1,
+            ..WriterOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        writer.replay().next().unwrap().unwrap().payload,
+        b"existing"
+    );
+    assert!(matches!(
+        writer.append(b"too large".to_vec()),
+        Err(WalError::PayloadTooLarge { .. })
+    ));
+    assert_eq!(writer.next_sequence_id(), 1);
+    append(&mut writer, b"x");
+    commit(&mut writer);
+}
+
+#[test]
+fn a_watermark_inside_a_frame_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    let segment = dir.path().join("seg-0.wal");
+    {
+        let mut writer = Writer::open(dir.path()).unwrap();
+        append(&mut writer, b"record");
+    }
+    let length = fs::metadata(&segment).unwrap().len();
+    Manifest::open(dir.path().join("MANIFEST"))
+        .unwrap()
+        .advance(length - 1)
+        .unwrap();
+    assert!(matches!(
+        Writer::open(dir.path()),
+        Err(WalError::MidLogCorruption { offset: 0, .. })
+    ));
+    assert_eq!(fs::metadata(&segment).unwrap().len(), length);
+}
+
 #[cfg(feature = "sentinel")]
 #[test]
 fn sentinel_observes_commit_without_changing_the_durability_outcome() {
