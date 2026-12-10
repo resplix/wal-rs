@@ -23,3 +23,7 @@ pub use writer::{AppendOutcome, DEFAULT_MAX_SEGMENT_BYTES, Writer, WriterOptions
 
 #[cfg(feature = "sentinel")]
 pub use writer::SyncObservation;
+
+/// Sentinel types used by the optional WAL integration.
+#[cfg(feature = "sentinel")]
+pub use sentinel_io as sentinel;
