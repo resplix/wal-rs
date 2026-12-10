@@ -1,65 +1,31 @@
-# wal-rs Durability Contract
+# WAL durability contract
 
-## The ordering rule
+The writer serializes appends under an exclusive directory lock. The lock remains held until the writer is dropped. Callers should access the WAL directory through the writer when modifying the log.
 
-Every append that the caller wants to be durable follows this exact
-sequence. **The order is not negotiable.** Violating it breaks the
-recovery model in docs/recovery-model.md.
+## Commit order
 
-    1. append frame bytes to segment file (buffered)
-    2. fdatasync(segment)                  → segment data durable
-    3. update manifest.durable_end in memory
-    4. write 20-byte manifest              → bookmark updated
-    5. fdatasync(manifest)                 → bookmark durable
-    6. return AppendOutcome::Durable to caller
+1. Append record bytes in sequence order.
+2. Before rotating, sync the segment being sealed and publish the successor's directory entry.
+3. On `sync()`, sync the active segment. All prior segments have already crossed the data barrier.
+4. Write and sync a temporary manifest. Publish it in the WAL directory and durably commit the namespace update.
+5. Update the in-memory watermark and return `AppendOutcome::Durable`.
 
-## Why this order
+The watermark is an exclusive byte offset across all segments. An append can make earlier data persistent during rotation while its whole batch still awaits acknowledgement. A process can die after publishing the manifest but before returning to the caller. On restart that batch can be replayable even if the caller never received the acknowledgement.
 
-- Step 2 must come before step 4. If the manifest says "durable up to
-  offset X" but the segment bytes at X are not yet durable, recovery
-  will treat real data as torn tail and **truncate live data**.
-- Step 5 must succeed before we ack. If the manifest fsync fails, the
-  bookmark is stale (points to an earlier offset). Recovery is then
-  *conservative* (truncates more than necessary) but never *wrong*
-  (never claims corrupt data is durable). Stale bookmark = safe.
+| Outcome | Meaning for the caller |
+| --- | --- |
+| `WrittenNotSynced` | The frame was written. Call `sync()` to confirm the pending prefix. |
+| `Durable` | The confirmed prefix includes all records currently appended. |
+| `PartialWrite` | The write stopped before the frame was complete. The writer is poisoned. |
+| `SyncFailed` | The operation reached an I/O failure and its on-disk outcome is uncertain. The writer is poisoned. |
 
-## The failure taxonomy
+After a write or sync failure, the in-memory watermark remains the last confirmed prefix. Close and reopen to recover before writing again. A successful reopen can find a later watermark if publication completed before the error. The API does not sync automatically when dropped.
 
-| Failure point | Outcome to caller | State on disk | Recovery sees |
-|---|---|---|---|
-| Step 1 (write) fails | `PartialWrite { bytes }` | torn frame at tail | TornTail at last good offset |
-| Step 2 (segment fsync) fails | `SyncFailed` | segment bytes maybe durable | **unknown** — treat as stale manifest |
-| Step 4 (manifest write) fails | `SyncFailed` | segment durable, bookmark stale | TornTail at old watermark (safe) |
-| Step 5 (manifest fsync) fails | `SyncFailed` | same as above | same as above |
+## Filesystem barriers
 
-**Key insight:** every failure mode degrades to "stale bookmark," which
-recovery handles conservatively. There is no failure mode that makes
-recovery *over-trust* the manifest. That's the safety property.
+On Unix the implementation syncs the staging file, publishes its name in the same directory, and syncs the directory. On Windows it syncs the staging file and uses same-volume `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`. Installations require a filesystem with working file locks and durability barriers. Cross-compilation and ordinary process tests cannot establish power-loss guarantees on a particular filesystem, disk controller, or network volume.
 
-## What `AppendOutcome` must express
+A WAL acknowledgement covers the local log. An application's source acknowledgement, target commit, and checkpoint must be coupled by its own recovery and idempotency protocol.
 
-    pub enum AppendOutcome {
-        /// Segment + manifest both fsynced. Caller may ack.
-        Durable,
-        /// Bytes handed to OS, not yet fsynced. Not durable.
-        WrittenNotSynced,
-        /// Partial frame written. Segment is poisoned until recovery.
-        PartialWrite { bytes_written: usize },
-        /// fsync failed — durability UNKNOWN. Caller must escalate.
-        SyncFailed { source: io::Error },
-    }
-
-`Durable` is the only variant safe to ack. `SyncFailed` means "I don't
-know" — never interpret it as "the write didn't happen."
-
-## Poisoning
-
-After `PartialWrite` or `SyncFailed`, the writer sets `poisoned = true`.
-All subsequent `append()` calls return `WalError::Poisoned`. Only a
-fresh `Writer::open()` (which runs recovery) clears the poison.
-
-Why: a partial frame sits at the tail. Appending more frames after it
-would make the tail structurally corrupt, and recovery would see a
-valid frame *after* a torn one — which is exactly the mid-log
-corruption case the model cannot distinguish from real corruption.
-Poisoning forces recovery to run before more writes.
+- [Linux fsync and directory persistence](https://man7.org/linux/man-pages/man2/fsync.2.html)
+- [Win32 MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
