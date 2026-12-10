@@ -59,10 +59,13 @@ impl Frame {
             return Ok(None);
         };
         header.verify(payload)?;
+        let mut owned = Vec::new();
+        reserve_payload(&mut owned, payload.len())?;
+        owned.extend_from_slice(payload);
         Ok(Some((
             Frame {
                 sequence_id: header.sequence_id,
-                payload: payload.to_vec(),
+                payload: owned,
             },
             total,
         )))
@@ -83,7 +86,9 @@ impl Frame {
             return Err(incomplete_frame());
         }
 
-        payload.resize(header.payload_len as usize, 0);
+        let payload_len = header.payload_len as usize;
+        reserve_payload(payload, payload_len)?;
+        payload.resize(payload_len, 0);
         reader.read_exact(payload)?;
         header.verify(payload)?;
         Ok(header.sequence_id)
@@ -140,6 +145,17 @@ pub(crate) fn validate_payload_len(size: usize) -> Result<(), WalError> {
     Ok(())
 }
 
+fn reserve_payload(payload: &mut Vec<u8>, size: usize) -> io::Result<()> {
+    payload
+        .try_reserve_exact(size.saturating_sub(payload.len()))
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "cannot allocate WAL frame payload buffer",
+            )
+        })
+}
+
 fn incomplete_frame() -> WalError {
     io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete WAL frame").into()
 }
@@ -147,6 +163,12 @@ fn incomplete_frame() -> WalError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_buffer_reservation_returns_out_of_memory() {
+        let error = reserve_payload(&mut Vec::new(), usize::MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+    }
 
     #[test]
     fn round_trip() {
