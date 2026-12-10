@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 fn write_frames(path: &std::path::Path, frames: &[Frame]) {
     let mut f = std::fs::OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
         .open(path)
         .unwrap();
@@ -96,11 +96,11 @@ fn torn_tail_payload() {
     f.sync_data().unwrap();
 
     let mut m = Manifest::open_or_create(&man).unwrap();
-    m.advance(good_end).unwrap();
+    m.advance(frames[0].encoded_len() as u64).unwrap();
 
     match scan_segment(&seg, &m).unwrap() {
         RecoveryVerdict::TornTail { truncate_at, .. } => {
-            // Last *complete* frame is frame 0.
+            // The watermark only confirmed frame 0.
             assert_eq!(truncate_at, frames[0].encoded_len() as u64);
         }
         v => panic!("expected TornTail, got {v:?}"),
@@ -186,7 +186,7 @@ fn garbage_tail_is_torn() {
 
     // Append random garbage beyond the durable watermark.
     let mut f = std::fs::OpenOptions::new().append(true).open(&seg).unwrap();
-    f.write_all(&vec![0xAA; 64]).unwrap();
+    f.write_all(&[0xAA; 64]).unwrap();
     f.sync_data().unwrap();
 
     let mut m = Manifest::open_or_create(&man).unwrap();

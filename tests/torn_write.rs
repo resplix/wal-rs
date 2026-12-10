@@ -12,13 +12,13 @@ use std::io::Write;
 use wal_rs::frame::{Frame, HEADER_LEN};
 use wal_rs::manifest::Manifest;
 use wal_rs::reader::{RecoveryVerdict, scan_segment};
-use wal_rs::writer::Writer;
+use wal_rs::writer::{AppendOutcome, Writer};
 
 use tempfile::TempDir;
 
 fn write_frames_direct(path: &std::path::Path, frames: &[Frame]) -> u64 {
     let mut f = OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
         .open(path)
         .unwrap();
@@ -79,7 +79,7 @@ fn torn_in_header_with_stale_manifest_truncates() {
         Frame::new(0, b"a".to_vec()).unwrap(),
         Frame::new(1, b"bb".to_vec()).unwrap(),
     ];
-    let full_len = write_frames_direct(&seg, &frames);
+    write_frames_direct(&seg, &frames);
     let first_len = frames[0].encoded_len() as u64;
 
     let f = OpenOptions::new().write(true).open(&seg).unwrap();
@@ -113,7 +113,7 @@ fn torn_in_payload_truncates_to_previous_frame() {
         Frame::new(0, b"a".to_vec()).unwrap(),
         Frame::new(1, b"x".repeat(200)).unwrap(),
     ];
-    let full_len = write_frames_direct(&seg, &frames);
+    write_frames_direct(&seg, &frames);
     let first_len = frames[0].encoded_len() as u64;
 
     // Half the payload of frame 1 landed.
@@ -144,9 +144,12 @@ fn writer_recovers_and_resumes_after_torn_tail() {
     {
         let mut w = Writer::open(dir.path()).unwrap();
         for i in 0..3u64 {
-            w.append(format!("r{i}").into_bytes()).unwrap();
+            assert!(matches!(
+                w.append(format!("r{i}").into_bytes()).unwrap(),
+                AppendOutcome::WrittenNotSynced
+            ));
         }
-        w.sync().unwrap();
+        assert!(matches!(w.sync().unwrap(), AppendOutcome::Durable));
     }
 
     // Simulate torn write: append garbage beyond durable watermark.
@@ -159,8 +162,11 @@ fn writer_recovers_and_resumes_after_torn_tail() {
     let mut w = Writer::open(dir.path()).unwrap();
     assert_eq!(w.next_sequence_id(), 3);
 
-    w.append(b"after-recovery".to_vec()).unwrap();
-    w.sync().unwrap();
+    assert!(matches!(
+        w.append(b"after-recovery".to_vec()).unwrap(),
+        AppendOutcome::WrittenNotSynced
+    ));
+    assert!(matches!(w.sync().unwrap(), AppendOutcome::Durable));
 
     // Verify the new frame is readable.
     let m = Manifest::open_or_create(dir.path().join("MANIFEST")).unwrap();
@@ -168,25 +174,4 @@ fn writer_recovers_and_resumes_after_torn_tail() {
         RecoveryVerdict::Clean { last_seq, .. } => assert_eq!(last_seq, Some(3)),
         v => panic!("expected Clean after recovery, got {v:?}"),
     }
-}
-
-#[test]
-fn partial_write_poisons_writer() {
-    // We can't force a real write() failure portably, but we can
-    // force `append_frame` to see a poisoned segment by poisoning
-    // it first through a sync failure path... which we also can't
-    // force directly.
-    //
-    // Instead: verify the *type-level* contract. A segment that is
-    // poisoned must reject further appends with WalError::Poisoned.
-    //
-    // We reach the poisoned state by truncating to an offset that
-    // is not a frame boundary, then calling recovery in MidLog mode,
-    // which is an Err — the writer never opens. So the observable
-    // contract we can test is: mid-log corruption refuses to open.
-    //
-    // The PartialWrite -> poisoned transition is covered indirectly
-    // by `writer_recovers_and_resumes_after_torn_tail` (the writer
-    // opens, recovers, resumes). A direct test needs fault injection,
-    // which is fault-harness's job, not wal-rs's.
 }

@@ -7,19 +7,22 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use wal_rs::WalError;
-use wal_rs::frame::Frame;
+use wal_rs::frame::{Frame, HEADER_LEN};
 use wal_rs::manifest::Manifest;
 use wal_rs::reader::{RecoveryVerdict, scan_segment};
-use wal_rs::writer::Writer;
+use wal_rs::writer::{AppendOutcome, Writer};
 
 use tempfile::TempDir;
 
 fn write_frames_synced(dir: &std::path::Path, payloads: &[&[u8]]) -> u64 {
     let mut w = Writer::open(dir).unwrap();
     for p in payloads {
-        w.append(p.to_vec()).unwrap();
+        assert!(matches!(
+            w.append(p.to_vec()).unwrap(),
+            AppendOutcome::WrittenNotSynced
+        ));
     }
-    w.sync().unwrap();
+    assert!(matches!(w.sync().unwrap(), AppendOutcome::Durable));
     w.durable_end()
 }
 
@@ -120,14 +123,14 @@ fn bad_magic_fails_closed() {
     write_frames_synced(dir.path(), &[b"x", b"y"]);
     let seg = dir.path().join("seg-0.wal");
 
-    // Destroy frame 1's magic (bytes 25..29).
-    for i in 25..29 {
+    let second_frame = HEADER_LEN as u64 + 1;
+    for i in second_frame..second_frame + 4 {
         flip_byte(&seg, i);
     }
 
     let m = Manifest::open_or_create(dir.path().join("MANIFEST")).unwrap();
     match scan_segment(&seg, &m).unwrap() {
-        RecoveryVerdict::MidLogCorruption { offset, .. } => assert_eq!(offset, 25),
+        RecoveryVerdict::MidLogCorruption { offset, .. } => assert_eq!(offset, second_frame),
         v => panic!("expected MidLogCorruption, got {v:?}"),
     }
 }
@@ -145,7 +148,7 @@ fn sequence_gap_fails_closed() {
         Frame::new(7, b"c".to_vec()).unwrap(),
     ];
     let mut f = OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
         .open(&seg)
         .unwrap();
