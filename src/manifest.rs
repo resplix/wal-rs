@@ -4,112 +4,105 @@
 //! See docs/recovery-model.md for why the manifest exists and why
 //! fsync ordering matters.
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::checksum::crc32c_bare;
 use crate::error::WalError;
+use crate::sync::publish_file;
 
-pub const MANIFEST_MAGIC: u32 = 0x5253_4D4E; // "RSMN"
+pub const MANIFEST_MAGIC: u32 = 0x5253_4D4E;
 pub const MANIFEST_VERSION: u32 = 1;
 pub const MANIFEST_LEN: usize = 20;
 
 #[derive(Debug)]
 pub struct Manifest {
     path: PathBuf,
-    file: File,
     durable_end: u64,
 }
 
-
 impl Manifest {
-    /// Open or create the manifest at `path`. On open, read the existing
-    /// durable watermark. On create, initialize to 0.
+    /// Opens an existing manifest, or creates a zero watermark.
+    ///
+    /// Use the WAL writer for opening a directory with existing segments.
+    /// It can distinguish a new log from one whose manifest went missing.
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self, WalError> {
-        let path = path.as_ref().to_path_buf();
-        let exists = path.exists();
+        let path = path.as_ref();
+        match Self::open(path) {
+            Err(WalError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                match Self::create(path) {
+                    Err(WalError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => Self::open(path),
+                    result => result,
+                }
+            }
+            result => result,
+        }
+    }
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&path)?;
-
-        if !exists || file.metadata()?.len() == 0 {
-            let mut me = Self {
-                path,
-                file,
-                durable_end: 0,
-            };
-            me.write_and_sync()?;
-            return Ok(me);
+    /// Opens an existing manifest. An invalid length, version or CRC fails closed.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, WalError> {
+        let path = path.as_ref();
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len != MANIFEST_LEN as u64 {
+            return Err(WalError::ManifestCorrupt {
+                reason: format!("wrong length: expected {MANIFEST_LEN} bytes, got {len}"),
+            });
         }
 
         let mut buf = [0u8; MANIFEST_LEN];
-        file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut buf)?;
-
         let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
         let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-        let durable = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let durable_end = u64::from_le_bytes(buf[8..16].try_into().unwrap());
         let stored_crc = u32::from_le_bytes(buf[16..20].try_into().unwrap());
 
         if magic != MANIFEST_MAGIC {
-            return Err(WalError::ManifestCorrupt {
-                reason: format!("bad magic 0x{magic:08X}"),
-            });
+            return Err(WalError::ManifestCorrupt { reason: format!("bad magic 0x{magic:08X}") });
         }
         if version != MANIFEST_VERSION {
-            return Err(WalError::ManifestCorrupt {
-                reason: format!("unsupported version {version}"),
-            });
+            return Err(WalError::ManifestCorrupt { reason: format!("unsupported version {version}") });
         }
-        let computed_crc = crc32c_bare(&buf[0..16]);
+        let computed_crc = crc32c_bare(&buf[..16]);
         if computed_crc != stored_crc {
             return Err(WalError::ManifestCorrupt {
-                reason: format!(
-                    "CRC mismatch: stored 0x{stored_crc:08X}, computed 0x{computed_crc:08X}"
-                ),
+                reason: format!("CRC mismatch: stored 0x{stored_crc:08X}, computed 0x{computed_crc:08X}"),
             });
         }
 
-        Ok(Self {
-            path,
-            file,
-            durable_end: durable,
-        })
+        Ok(Self { path: path.to_path_buf(), durable_end })
     }
 
-    pub fn durable_end(&self) -> u64 {
-        self.durable_end
+    pub(crate) fn create(path: &Path) -> Result<Self, WalError> {
+        write_manifest(path, 0, false)?;
+        Ok(Self { path: path.to_path_buf(), durable_end: 0 })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
+    pub fn durable_end(&self) -> u64 { self.durable_end }
+    pub fn path(&self) -> &Path { &self.path }
 
-    /// Update the durable watermark and fsync. Must be called AFTER
-    /// the corresponding segment data has been fsynced.
+    /// Publishes a new watermark after the caller has synced its records.
     pub fn advance(&mut self, new_durable_end: u64) -> Result<(), WalError> {
-        debug_assert!(new_durable_end >= self.durable_end);
-        self.durable_end = new_durable_end;
-        self.write_and_sync()
-    }
-
-    fn write_and_sync(&mut self) -> Result<(), WalError> {
-        let mut buf = [0u8; MANIFEST_LEN];
-        buf[0..4].copy_from_slice(&MANIFEST_MAGIC.to_le_bytes());
-        buf[4..8].copy_from_slice(&MANIFEST_VERSION.to_le_bytes());
-        buf[8..16].copy_from_slice(&self.durable_end.to_le_bytes());
-        let crc = crc32c_bare(&buf[0..16]);
-        buf[16..20].copy_from_slice(&crc.to_le_bytes());
-
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&buf)?;
-        self.file.sync_data()?;
+        if new_durable_end < self.durable_end {
+            return Err(WalError::WatermarkRegression { current: self.durable_end, proposed: new_durable_end });
+        }
+        if new_durable_end != self.durable_end {
+            write_manifest(&self.path, new_durable_end, true)?;
+            self.durable_end = new_durable_end;
+        }
         Ok(())
     }
+}
+
+fn write_manifest(path: &Path, durable_end: u64, replace: bool) -> io::Result<()> {
+    let mut buf = [0u8; MANIFEST_LEN];
+    buf[0..4].copy_from_slice(&MANIFEST_MAGIC.to_le_bytes());
+    buf[4..8].copy_from_slice(&MANIFEST_VERSION.to_le_bytes());
+    buf[8..16].copy_from_slice(&durable_end.to_le_bytes());
+    let crc = crc32c_bare(&buf[..16]);
+    buf[16..20].copy_from_slice(&crc.to_le_bytes());
+    publish_file(path, &buf, replace)
 }
 
 #[cfg(test)]

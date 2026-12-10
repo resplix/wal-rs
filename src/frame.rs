@@ -1,26 +1,16 @@
-//! Binary frame format for wal-rs.
-//!
-//! Layout (20-byte header, little-endian):
-//!
-//! ```text
-//! offset  size  field
-//! ------  ----  -----------------------------
-//! 0       4     magic       (0x52535058 = "RSPX")
-//! 4       8     sequence_id (u64 LE)
-//! 12      4     payload_len (u32 LE)
-//! 16      4     crc32c      (u32 LE, over seq||len||payload)
-//! 20      N     payload
-//! ```
-//!
-//! The CRC intentionally does NOT cover the magic (it identifies the
-//! format) or the CRC field itself (can't include its own hash).
+//! Versioned binary frames. All multibyte fields are little-endian.
 
-use crate::checksum::frame_crc;
+use std::io::{self, Read};
+
+use crate::checksum::{crc32c_bare, frame_crc};
 use crate::error::WalError;
 
-pub const MAGIC: u32 = 0x5253_5058; // "RSPX"
+/// Magic for frames whose CRC covers the sequence, length, and payload.
+pub const MAGIC: u32 = 0x5253_5032;
+/// Magic from earlier builds whose CRC covered the payload only.
+pub const LEGACY_MAGIC: u32 = 0x5253_5058;
 pub const HEADER_LEN: usize = 20;
-pub const MAX_PAYLOAD_LEN: u32 = 64 * 1024 * 1024; // 64 MiB safety cap
+pub const MAX_PAYLOAD_LEN: u32 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -30,79 +20,116 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(sequence_id: u64, payload: Vec<u8>) -> Result<Self, WalError> {
-        if payload.len() as u64 > MAX_PAYLOAD_LEN as u64 {
-            return Err(WalError::PayloadTooLarge {
-                size: payload.len(),
-                max: MAX_PAYLOAD_LEN,
-            });
-        }
+        validate_payload_len(payload.len())?;
         Ok(Self { sequence_id, payload })
     }
 
-    /// Serialize into `buf`. Appends, does not clear.
+    /// Appends the encoded frame to `buf`.
     pub fn encode_into(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&self.header_bytes());
+        buf.extend_from_slice(&self.payload);
+    }
+
+    pub(crate) fn header_bytes(&self) -> [u8; HEADER_LEN] {
         let payload_len = self.payload.len() as u32;
         let crc = frame_crc(self.sequence_id, payload_len, &self.payload);
-
-        buf.extend_from_slice(&MAGIC.to_le_bytes());
-        buf.extend_from_slice(&self.sequence_id.to_le_bytes());
-        buf.extend_from_slice(&payload_len.to_le_bytes());
-        buf.extend_from_slice(&crc.to_le_bytes());
-        buf.extend_from_slice(&self.payload);
+        let mut header = [0; HEADER_LEN];
+        header[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        header[4..12].copy_from_slice(&self.sequence_id.to_le_bytes());
+        header[12..16].copy_from_slice(&payload_len.to_le_bytes());
+        header[16..20].copy_from_slice(&crc.to_le_bytes());
+        header
     }
 
     pub fn encoded_len(&self) -> usize {
         HEADER_LEN + self.payload.len()
     }
 
-    /// Parse one frame from `buf` starting at `offset`.
-    /// Returns `Ok(Some((frame, bytes_consumed)))` on a valid frame,
-    /// `Ok(None)` if the buffer doesn't yet contain a full frame,
-    /// `Err(_)` on a definitively corrupted or invalid frame.
+    /// Decodes one frame. A short header or payload returns `Ok(None)`.
     pub fn decode(buf: &[u8]) -> Result<Option<(Frame, usize)>, WalError> {
-        if buf.len() < HEADER_LEN {
+        let Some(header_bytes) = buf.first_chunk::<HEADER_LEN>() else {
             return Ok(None);
+        };
+        let header = Header::decode(header_bytes)?;
+        let total = HEADER_LEN + header.payload_len as usize;
+        let Some(payload) = buf.get(HEADER_LEN..total) else {
+            return Ok(None);
+        };
+        header.verify(payload)?;
+        Ok(Some((Frame { sequence_id: header.sequence_id, payload: payload.to_vec() }, total)))
+    }
+
+    pub(crate) fn read_payload(
+        reader: &mut impl Read,
+        remaining: u64,
+        payload: &mut Vec<u8>,
+    ) -> Result<u64, WalError> {
+        if remaining < HEADER_LEN as u64 {
+            return Err(incomplete_frame());
+        }
+        let mut bytes = [0; HEADER_LEN];
+        reader.read_exact(&mut bytes)?;
+        let header = Header::decode(&bytes)?;
+        if u64::from(header.payload_len) > remaining - HEADER_LEN as u64 {
+            return Err(incomplete_frame());
         }
 
-        let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-        if magic != MAGIC {
+        payload.resize(header.payload_len as usize, 0);
+        reader.read_exact(payload)?;
+        header.verify(payload)?;
+        Ok(header.sequence_id)
+    }
+}
+
+struct Header {
+    magic: u32,
+    sequence_id: u64,
+    payload_len: u32,
+    stored_crc: u32,
+}
+
+impl Header {
+    fn decode(bytes: &[u8; HEADER_LEN]) -> Result<Self, WalError> {
+        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        if !matches!(magic, MAGIC | LEGACY_MAGIC) {
             return Err(WalError::BadMagic { found: magic });
         }
+        let payload_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        validate_payload_len(payload_len as usize)?;
+        Ok(Self {
+            magic,
+            sequence_id: u64::from_le_bytes(bytes[4..12].try_into().unwrap()),
+            payload_len,
+            stored_crc: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+        })
+    }
 
-        let sequence_id = u64::from_le_bytes(buf[4..12].try_into().unwrap());
-        let payload_len = u32::from_le_bytes(buf[12..16].try_into().unwrap());
-        let stored_crc = u32::from_le_bytes(buf[16..20].try_into().unwrap());
-
-        if payload_len > MAX_PAYLOAD_LEN {
-            return Err(WalError::PayloadTooLarge {
-                size: payload_len as usize,
-                max: MAX_PAYLOAD_LEN,
-            });
-        }
-
-        let total = HEADER_LEN + payload_len as usize;
-        if buf.len() < total {
-            return Ok(None); // incomplete frame — not yet an error
-        }
-
-        let payload = &buf[HEADER_LEN..total];
-        let computed = frame_crc(sequence_id, payload_len, payload);
-        if computed != stored_crc {
+    fn verify(&self, payload: &[u8]) -> Result<(), WalError> {
+        let computed = if self.magic == LEGACY_MAGIC {
+            crc32c_bare(payload)
+        } else {
+            frame_crc(self.sequence_id, self.payload_len, payload)
+        };
+        if computed != self.stored_crc {
             return Err(WalError::CrcMismatch {
-                sequence_id,
-                stored: stored_crc,
+                sequence_id: self.sequence_id,
+                stored: self.stored_crc,
                 computed,
             });
         }
-
-        Ok(Some((
-            Frame {
-                sequence_id,
-                payload: payload.to_vec(),
-            },
-            total,
-        )))
+        Ok(())
     }
+}
+
+pub(crate) fn validate_payload_len(size: usize) -> Result<(), WalError> {
+    if size > MAX_PAYLOAD_LEN as usize {
+        return Err(WalError::PayloadTooLarge { size, max: MAX_PAYLOAD_LEN });
+    }
+    Ok(())
+}
+
+fn incomplete_frame() -> WalError {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete WAL frame").into()
 }
 
 #[cfg(test)]
