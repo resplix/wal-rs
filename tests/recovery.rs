@@ -125,7 +125,11 @@ fn mid_log_corruption_fails_closed() {
     // Corrupt a byte in the middle of frame 2's payload.
     let offset_of_frame_2: u64 = frames[..2].iter().map(|f| f.encoded_len() as u64).sum();
     let corrupt_at = offset_of_frame_2 + 20 + 1; // header + 1 byte into payload
-    let mut f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&seg)
+        .unwrap();
     f.seek(SeekFrom::Start(corrupt_at)).unwrap();
     let mut byte = [0u8; 1];
     std::io::Read::read_exact(&mut f, &mut byte).unwrap();
@@ -218,7 +222,11 @@ fn stale_manifest_is_conservative() {
     // Note: we don't corrupt the header, just flip a payload byte.
     let offset_of_frame_2 = durable_prefix;
     let corrupt_at = offset_of_frame_2 + 20;
-    let mut f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&seg)
+        .unwrap();
     f.seek(SeekFrom::Start(corrupt_at)).unwrap();
     let mut b = [0u8; 1];
     std::io::Read::read_exact(&mut f, &mut b).unwrap();
