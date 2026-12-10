@@ -161,6 +161,21 @@ mod tests {
     }
 
     #[test]
+    fn current_wire_format_matches_the_reference_bytes() {
+        let mut bytes = Vec::new();
+        Frame::new(7, b"wal".to_vec())
+            .unwrap()
+            .encode_into(&mut bytes);
+        assert_eq!(
+            bytes,
+            [
+                0x32, 0x50, 0x53, 0x52, 0x07, 0, 0, 0, 0, 0, 0, 0, 0x03, 0, 0, 0, 0x53, 0xA7, 0x87,
+                0x45, b'w', b'a', b'l',
+            ]
+        );
+    }
+
+    #[test]
     fn incomplete_header_returns_none() {
         assert!(Frame::decode(&[0u8; 10]).unwrap().is_none());
     }
