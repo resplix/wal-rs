@@ -8,14 +8,19 @@ license = "Apache-2.0 OR MIT"
 repository = "https://github.com/resplix/wal-rs"
 
 [features]
-default = ["crc32c"]          # Default CRC32C
-crc32c = ["dep:crc32c"]       # Castagnoli (recommended)
-legacy-crc32 = ["dep:crc"]    # Ethernet CRC32 (optional)
+default = ["crc32c"]
+# Compatibility feature names. Every build uses the WAL format's CRC32C.
+crc32c = []
+legacy-crc32 = []
 
 [dependencies]
-crc32c = { version = "0.6", optional = true }
-crc = { version = "3", optional = true }
+crc32c = "0.6"
 thiserror = "1.0"
 
-[dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
