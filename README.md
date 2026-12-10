@@ -62,7 +62,13 @@ wal.watch_shutdown(ShutdownSignals::install()?);
 
 let memory = MemoryProbe::new(Some(10.0), Some(5.0))?;
 // Poll at a batch boundary, before requesting more work.
-let stop_intake = wal.shutdown_requested().is_some() || memory.poll()?.is_some();
+let stop_intake = wal.shutdown_requested().is_some() || match memory.poll() {
+    Ok(pressure) => pressure.is_some(),
+    Err(error) => {
+        eprintln!("memory probe unavailable: {error}");
+        false
+    }
+};
 if stop_intake {
     match wal.sync()? {
         AppendOutcome::Durable => { /* Acknowledge accepted records. */ }
