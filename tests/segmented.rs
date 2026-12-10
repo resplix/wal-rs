@@ -21,6 +21,7 @@ fn commit(writer: &mut Writer) {
 fn options() -> WriterOptions {
     WriterOptions {
         max_segment_bytes: 2 * (HEADER_LEN as u64 + 1),
+        ..WriterOptions::default()
     }
 }
 
