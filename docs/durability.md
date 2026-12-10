@@ -16,7 +16,7 @@ The watermark is an exclusive byte offset across all segments. An append can mak
 | --- | --- |
 | `WrittenNotSynced` | The frame was written. Call `sync()` to confirm the pending prefix. |
 | `Durable` | The confirmed prefix includes all records currently appended. |
-| `PartialWrite` | The write stopped before the frame was complete. The writer is poisoned. |
+| `PartialWrite` | The write stopped before the frame was complete. The outcome carries the original I/O error and the number of bytes written. The writer is poisoned. |
 | `SyncFailed` | The operation reached an I/O failure and its on-disk outcome is uncertain. The writer is poisoned. |
 
 After a write or sync failure, the in-memory watermark remains the last confirmed prefix. Close and reopen to recover before writing again. A successful reopen can find a later watermark if publication completed before the error. The API does not sync automatically when dropped.
