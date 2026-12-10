@@ -15,6 +15,12 @@ All integers are unsigned and little-endian. Every frame has a 20-byte header fo
 
 Current frame magic is numeric `0x52535032` (bytes `32 50 53 52`). The checksum is calculated over the encoded sequence ID, encoded length, and raw payload in that order. Readers also support legacy magic `0x52535058` (bytes `58 50 53 52`), whose checksum covers the payload only. New and legacy frames can occupy the same segment, and new appends always use the current magic.
 
+Reference frame for sequence `7` and payload `wal`, in hexadecimal.
+
+```text
+32 50 53 52 07 00 00 00 00 00 00 00 03 00 00 00 53 a7 87 45 77 61 6c
+```
+
 ## Manifest encoding
 
 The manifest is a 20-byte file named `MANIFEST`. Its layout remains compatible with existing logs.
