@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
-use crate::frame::{Frame, HEADER_LEN};
+use crate::frame::{Frame, HEADER_LEN, MAX_PAYLOAD_LEN};
 use crate::manifest::Manifest;
 use crate::recovery::{RecoveredLog, recover_log, segment_ids, segment_path};
 use crate::replay::Replay;
@@ -18,12 +18,14 @@ pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct WriterOptions {
     pub max_segment_bytes: u64,
+    pub max_payload_bytes: u32,
 }
 
 impl Default for WriterOptions {
     fn default() -> Self {
         Self {
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
+            max_payload_bytes: MAX_PAYLOAD_LEN,
         }
     }
 }
@@ -53,6 +55,7 @@ pub struct Writer {
     segment_base: u64,
     next_seq: u64,
     max_segment_bytes: u64,
+    max_payload_bytes: u32,
     poisoned: bool,
     _lock: File,
 }
@@ -67,6 +70,12 @@ impl Writer {
         dir: impl AsRef<Path>,
         options: WriterOptions,
     ) -> Result<Self, WalError> {
+        if options.max_payload_bytes > MAX_PAYLOAD_LEN {
+            return Err(WalError::PayloadTooLarge {
+                size: options.max_payload_bytes as usize,
+                max: MAX_PAYLOAD_LEN,
+            });
+        }
         if options.max_segment_bytes < HEADER_LEN as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -117,6 +126,7 @@ impl Writer {
             segment_base,
             next_seq: next_sequence,
             max_segment_bytes: options.max_segment_bytes,
+            max_payload_bytes: options.max_payload_bytes,
             poisoned: false,
             _lock: lock,
         })
@@ -137,6 +147,12 @@ impl Writer {
     /// Appends a frame. Call `sync` before acknowledging it as durable.
     pub fn append(&mut self, payload: Vec<u8>) -> Result<AppendOutcome, WalError> {
         self.check_writable()?;
+        if payload.len() > self.max_payload_bytes as usize {
+            return Err(WalError::PayloadTooLarge {
+                size: payload.len(),
+                max: self.max_payload_bytes,
+            });
+        }
         let frame = Frame::new(self.next_seq, payload)?;
         let next_sequence = self.next_seq.checked_add(1).ok_or(WalError::LogFull)?;
         let size = frame.encoded_len() as u64;
