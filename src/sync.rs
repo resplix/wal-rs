@@ -22,6 +22,10 @@ fn parent_dir(path: &Path) -> &Path {
 
 pub(crate) fn create_directory(path: &Path) -> io::Result<()> {
     if path.is_dir() {
+        #[cfg(not(windows))]
+        if path.parent().is_some() {
+            sync_directory(parent_dir(path))?;
+        }
         return Ok(());
     }
 
