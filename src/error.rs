@@ -32,6 +32,21 @@ pub enum WalError {
         durable_end: u64,
     },
 
+    #[error("durable watermark cannot decrease from {current} to {proposed}")]
+    WatermarkRegression { current: u64, proposed: u64 },
+
+    #[error("another writer already holds the WAL lock")]
+    WriterBusy,
+
+    #[error("invalid WAL segment layout: {0}")]
+    SegmentLayout(String),
+
+    #[error("WAL sequence or offset space exhausted")]
+    LogFull,
+
+    #[error("encoded frame size {size} exceeds the segment limit of {limit} bytes")]
+    FrameExceedsSegment { size: u64, limit: u64 },
+
     #[error("WAL poisoned: {reason}")]
     Poisoned { reason: String },
 
