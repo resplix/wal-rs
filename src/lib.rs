@@ -1,4 +1,4 @@
-//! Segmented binary write-ahead log with explicit durability.
+#![doc = include_str!("../README.md")]
 
 pub mod checksum;
 pub mod error;
