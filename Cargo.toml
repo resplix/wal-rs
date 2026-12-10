@@ -1,12 +1,16 @@
 [package]
-name = "wal-rs"
+name = "resplix-wal-rs"
 version = "0.1.0"
 edition = "2024"
 autobenches = false
-rust-version = "1.97.2"
+rust-version = "1.97.1"
 description = "A segmented binary Write-Ahead Log for Rust storage engines, CDC pipelines, and streaming infrastructure."
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/resplix/wal-rs"
+readme = "README.md"
+
+[lib]
+name = "wal_rs"
 
 [features]
 default = ["crc32c"]
