@@ -37,6 +37,14 @@ pub enum AppendOutcome {
     SyncFailed { source: io::Error },
 }
 
+#[cfg(feature = "sentinel")]
+#[derive(Debug)]
+#[must_use = "check the WAL durability outcome"]
+pub struct SyncObservation {
+    pub outcome: AppendOutcome,
+    pub event: Option<sentinel_io::StorageEvent>,
+}
+
 pub struct Writer {
     dir: PathBuf,
     current: Segment,
@@ -179,6 +187,25 @@ impl Writer {
             return self.fail_io(error);
         }
         Ok(AppendOutcome::Durable)
+    }
+
+    /// Times a real commit with Sentinel and preserves the WAL outcome.
+    /// An already-durable prefix produces no event.
+    #[cfg(feature = "sentinel")]
+    pub fn sync_observed(
+        &mut self,
+        probe: &sentinel_io::StorageProbe,
+    ) -> Result<SyncObservation, WalError> {
+        let pending = self.end() != Some(self.durable_end());
+        let started = std::time::Instant::now();
+        let outcome = self.sync()?;
+        let result = match &outcome {
+            AppendOutcome::Durable if pending => Some(Ok(())),
+            AppendOutcome::SyncFailed { source } => Some(Err(io::Error::from(source.kind()))),
+            _ => None,
+        };
+        let event = result.and_then(|result| probe.observe_sync(started.elapsed(), &result));
+        Ok(SyncObservation { outcome, event })
     }
 
     fn check_writable(&self) -> Result<(), WalError> {

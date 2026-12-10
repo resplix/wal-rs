@@ -20,3 +20,6 @@ pub use replay::Replay;
 pub use segment::{FrameAppend, Segment};
 pub use sync::{fdatasync, fsync};
 pub use writer::{AppendOutcome, DEFAULT_MAX_SEGMENT_BYTES, Writer, WriterOptions};
+
+#[cfg(feature = "sentinel")]
+pub use writer::SyncObservation;
