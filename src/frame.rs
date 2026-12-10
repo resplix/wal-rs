@@ -21,7 +21,10 @@ pub struct Frame {
 impl Frame {
     pub fn new(sequence_id: u64, payload: Vec<u8>) -> Result<Self, WalError> {
         validate_payload_len(payload.len())?;
-        Ok(Self { sequence_id, payload })
+        Ok(Self {
+            sequence_id,
+            payload,
+        })
     }
 
     /// Appends the encoded frame to `buf`.
@@ -56,7 +59,13 @@ impl Frame {
             return Ok(None);
         };
         header.verify(payload)?;
-        Ok(Some((Frame { sequence_id: header.sequence_id, payload: payload.to_vec() }, total)))
+        Ok(Some((
+            Frame {
+                sequence_id: header.sequence_id,
+                payload: payload.to_vec(),
+            },
+            total,
+        )))
     }
 
     pub(crate) fn read_payload(
@@ -123,7 +132,10 @@ impl Header {
 
 pub(crate) fn validate_payload_len(size: usize) -> Result<(), WalError> {
     if size > MAX_PAYLOAD_LEN as usize {
-        return Err(WalError::PayloadTooLarge { size, max: MAX_PAYLOAD_LEN });
+        return Err(WalError::PayloadTooLarge {
+            size,
+            max: MAX_PAYLOAD_LEN,
+        });
     }
     Ok(())
 }

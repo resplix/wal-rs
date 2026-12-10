@@ -27,7 +27,10 @@ pub(crate) fn create_directory(path: &Path) -> io::Result<()> {
 
     let parent = parent_dir(path);
     if parent == path {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "no existing WAL directory ancestor"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no existing WAL directory ancestor",
+        ));
     }
     create_directory(parent)?;
 
@@ -53,7 +56,9 @@ pub(crate) fn create_directory(path: &Path) -> io::Result<()> {
 /// publishes its name durably. The destination is untouched before publication.
 pub(crate) fn publish_file(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     let parent = parent_dir(path);
-    let mut temp = tempfile::Builder::new().prefix(".wal-").tempfile_in(parent)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".wal-")
+        .tempfile_in(parent)?;
     temp.write_all(bytes)?;
     fsync(temp.as_file())?;
 
@@ -97,11 +102,16 @@ fn move_windows(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
     };
 
     fn encode(path: &Path) -> io::Result<Vec<u16>> {
-        let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing WAL file name"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing WAL file name"))?;
         let path = parent_dir(path).canonicalize()?.join(name);
         let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
         if units.contains(&0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "WAL path contains NUL"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WAL path contains NUL",
+            ));
         }
         units.push(0);
         Ok(units)

@@ -2,7 +2,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum WalError {
-    #[error("bad magic: found 0x{found:08X}, expected 0x{:08X}", crate::frame::MAGIC)]
+    #[error(
+        "bad magic: found 0x{found:08X}, expected 0x{:08X}",
+        crate::frame::MAGIC
+    )]
     BadMagic { found: u32 },
 
     #[error("payload too large: {size} bytes, max {max}")]
@@ -25,7 +28,9 @@ pub enum WalError {
     #[error("manifest corrupt: {reason}")]
     ManifestCorrupt { reason: String },
 
-    #[error("mid-log corruption at offset {offset} (seq {seq_id}); durable watermark is {durable_end}. Refusing to recover.")]
+    #[error(
+        "mid-log corruption at offset {offset} (seq {seq_id}); durable watermark is {durable_end}. Refusing to recover."
+    )]
     MidLogCorruption {
         offset: u64,
         seq_id: u64,

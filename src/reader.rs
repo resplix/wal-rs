@@ -14,9 +14,19 @@ use crate::manifest::Manifest;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryVerdict {
-    Clean { last_valid_offset: u64, last_seq: Option<u64> },
-    TornTail { truncate_at: u64, last_seq: Option<u64> },
-    MidLogCorruption { offset: u64, seq_id: Option<u64>, durable_end: u64 },
+    Clean {
+        last_valid_offset: u64,
+        last_seq: Option<u64>,
+    },
+    TornTail {
+        truncate_at: u64,
+        last_seq: Option<u64>,
+    },
+    MidLogCorruption {
+        offset: u64,
+        seq_id: Option<u64>,
+        durable_end: u64,
+    },
 }
 
 pub struct Scanner<'a> {
@@ -60,7 +70,12 @@ pub(crate) fn scan_file(
                     durable_end,
                 });
             }
-            Err(_) => return Ok(RecoveryVerdict::TornTail { truncate_at: offset, last_seq }),
+            Err(_) => {
+                return Ok(RecoveryVerdict::TornTail {
+                    truncate_at: offset,
+                    last_seq,
+                });
+            }
         };
 
         let next_offset = offset + HEADER_LEN as u64 + payload.len() as u64;
@@ -87,7 +102,10 @@ pub(crate) fn scan_file(
             durable_end,
         });
     }
-    Ok(RecoveryVerdict::Clean { last_valid_offset: offset, last_seq })
+    Ok(RecoveryVerdict::Clean {
+        last_valid_offset: offset,
+        last_seq,
+    })
 }
 
 /// Scans a standalone segment using a segment-local manifest offset.

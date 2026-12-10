@@ -6,11 +6,11 @@
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 
+use wal_rs::WalError;
 use wal_rs::frame::Frame;
 use wal_rs::manifest::Manifest;
-use wal_rs::reader::{scan_segment, RecoveryVerdict};
+use wal_rs::reader::{RecoveryVerdict, scan_segment};
 use wal_rs::writer::Writer;
-use wal_rs::WalError;
 
 use tempfile::TempDir;
 
@@ -24,7 +24,11 @@ fn write_frames_synced(dir: &std::path::Path, payloads: &[&[u8]]) -> u64 {
 }
 
 fn flip_byte(path: &std::path::Path, offset: u64) {
-    let mut f = OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
     f.seek(SeekFrom::Start(offset)).unwrap();
     let mut b = [0u8; 1];
     f.read_exact(&mut b).unwrap();
@@ -46,7 +50,11 @@ fn payload_bitflip_fails_closed() {
 
     let m = Manifest::open_or_create(dir.path().join("MANIFEST")).unwrap();
     match scan_segment(&seg, &m).unwrap() {
-        RecoveryVerdict::MidLogCorruption { offset, durable_end, .. } => {
+        RecoveryVerdict::MidLogCorruption {
+            offset,
+            durable_end,
+            ..
+        } => {
             assert_eq!(offset, 25); // start of frame 1
             assert_eq!(durable_end, total);
         }
@@ -136,9 +144,15 @@ fn sequence_gap_fails_closed() {
         Frame::new(1, b"b".to_vec()).unwrap(),
         Frame::new(7, b"c".to_vec()).unwrap(),
     ];
-    let mut f = OpenOptions::new().create(true).write(true).open(&seg).unwrap();
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&seg)
+        .unwrap();
     let mut buf = Vec::new();
-    for fr in &frames { fr.encode_into(&mut buf); }
+    for fr in &frames {
+        fr.encode_into(&mut buf);
+    }
     f.write_all(&buf).unwrap();
     f.sync_data().unwrap();
     let total = buf.len() as u64;

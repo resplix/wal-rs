@@ -11,13 +11,17 @@ use std::io::Write;
 
 use wal_rs::frame::{Frame, HEADER_LEN};
 use wal_rs::manifest::Manifest;
-use wal_rs::reader::{scan_segment, RecoveryVerdict};
+use wal_rs::reader::{RecoveryVerdict, scan_segment};
 use wal_rs::writer::Writer;
 
 use tempfile::TempDir;
 
 fn write_frames_direct(path: &std::path::Path, frames: &[Frame]) -> u64 {
-    let mut f = OpenOptions::new().create(true).write(true).open(path).unwrap();
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(path)
+        .unwrap();
     let mut buf = Vec::new();
     for fr in frames {
         fr.encode_into(&mut buf);
@@ -88,7 +92,10 @@ fn torn_in_header_with_stale_manifest_truncates() {
     m.advance(first_len).unwrap();
 
     match scan_segment(&seg, &m).unwrap() {
-        RecoveryVerdict::TornTail { truncate_at, last_seq } => {
+        RecoveryVerdict::TornTail {
+            truncate_at,
+            last_seq,
+        } => {
             assert_eq!(truncate_at, first_len);
             assert_eq!(last_seq, Some(0));
         }
@@ -118,7 +125,10 @@ fn torn_in_payload_truncates_to_previous_frame() {
     m.advance(first_len).unwrap();
 
     match scan_segment(&seg, &m).unwrap() {
-        RecoveryVerdict::TornTail { truncate_at, last_seq } => {
+        RecoveryVerdict::TornTail {
+            truncate_at,
+            last_seq,
+        } => {
             assert_eq!(truncate_at, first_len);
             assert_eq!(last_seq, Some(0));
         }

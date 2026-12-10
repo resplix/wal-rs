@@ -1,51 +1,167 @@
-//! Recovery: act on a scanner verdict.
-//!
-//! The scanner (reader.rs) is read-only and returns a verdict.
-//! This module is the ONLY place that mutates a segment file during
-//! recovery. Live readers must never call into this module — they
-//! only use Scanner.
-//!
-//! Policy (see docs/recovery-model.md):
-//!   Clean           → open at EOF, resume appending
-//!   TornTail        → truncate to last good offset, open there
-//!   MidLogCorruption→ return Err, caller must not proceed
+//! Validates the durable prefix and repairs a torn active segment.
 
-use std::fs::File;
-use std::path::Path;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
 use crate::manifest::Manifest;
-use crate::reader::{Scanner, RecoveryVerdict};
+use crate::reader::{RecoveryVerdict, scan_file};
 use crate::segment::Segment;
 
-/// Recover `path` against `manifest` and return an appendable Segment
-/// positioned at the correct offset, plus the last sequence ID seen
-/// (if any) so the writer can continue numbering.
+/// Recovers one standalone segment using a segment-local manifest offset.
 pub fn recover_and_open(
     path: &Path,
     manifest: &Manifest,
 ) -> Result<(Segment, Option<u64>), WalError> {
-    let mut file = File::open(path)?;
-    let mut scanner = Scanner::new(&mut file, manifest);
-    let verdict = scanner.scan()?;
-    drop(file); // close the read handle before reopening for write
+    let verdict = scan_file(&mut File::open(path)?, manifest.durable_end(), None, false)?;
+    open_tail(path, verdict, 0, manifest.durable_end())
+}
 
+pub(crate) fn segment_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("seg-{id}.wal"))
+}
+
+pub(crate) fn segment_ids(dir: &Path) -> Result<Vec<u64>, WalError> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(number) = name
+            .strip_prefix("seg-")
+            .and_then(|name| name.strip_suffix(".wal"))
+        else {
+            continue;
+        };
+        let id = number
+            .parse::<u64>()
+            .ok()
+            .filter(|id| id.to_string() == number)
+            .ok_or_else(|| WalError::SegmentLayout(format!("invalid segment name {name}")))?;
+        if !entry.file_type()?.is_file() {
+            return Err(WalError::SegmentLayout(format!(
+                "{name} is not a regular file"
+            )));
+        }
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    for (expected, &id) in ids.iter().enumerate() {
+        if id != expected as u64 {
+            return Err(WalError::SegmentLayout(format!(
+                "expected seg-{expected}.wal, found seg-{id}.wal"
+            )));
+        }
+    }
+    Ok(ids)
+}
+
+pub(crate) struct RecoveredLog {
+    pub current: Segment,
+    pub segment_id: u64,
+    pub segment_base: u64,
+    pub next_sequence: u64,
+}
+
+pub(crate) fn recover_log(
+    dir: &Path,
+    ids: &[u64],
+    manifest: &Manifest,
+) -> Result<RecoveredLog, WalError> {
+    let durable_end = manifest.durable_end();
+    let Some((&tail_id, sealed_ids)) = ids.split_last() else {
+        if durable_end != 0 {
+            return Err(WalError::SegmentLayout(
+                "manifest references missing segments".into(),
+            ));
+        }
+        return Ok(RecoveredLog {
+            current: Segment::create(segment_path(dir, 0))?,
+            segment_id: 0,
+            segment_base: 0,
+            next_sequence: 0,
+        });
+    };
+    let mut segment_base = 0_u64;
+    let mut next_sequence = 0;
+
+    for &id in sealed_ids {
+        let mut file = File::open(segment_path(dir, id))?;
+        let local_watermark = durable_end
+            .saturating_sub(segment_base)
+            .min(file.metadata()?.len());
+        match scan_file(&mut file, local_watermark, Some(next_sequence), true)? {
+            RecoveryVerdict::Clean {
+                last_valid_offset,
+                last_seq: Some(last_seq),
+            } => {
+                segment_base = segment_base
+                    .checked_add(last_valid_offset)
+                    .ok_or(WalError::LogFull)?;
+                next_sequence = last_seq.checked_add(1).ok_or(WalError::LogFull)?;
+            }
+            RecoveryVerdict::MidLogCorruption { offset, seq_id, .. } => {
+                return Err(corruption(segment_base, offset, seq_id, durable_end));
+            }
+            _ => {
+                return Err(WalError::SegmentLayout(format!(
+                    "sealed segment {id} is incomplete"
+                )));
+            }
+        }
+    }
+
+    let path = segment_path(dir, tail_id);
+    let verdict = scan_file(
+        &mut File::open(&path)?,
+        durable_end.saturating_sub(segment_base),
+        Some(next_sequence),
+        false,
+    )?;
+    let (current, last_seq) = open_tail(&path, verdict, segment_base, durable_end)?;
+    if let Some(sequence) = last_seq {
+        next_sequence = sequence.checked_add(1).ok_or(WalError::LogFull)?;
+    }
+    segment_base
+        .checked_add(current.next_offset())
+        .ok_or(WalError::LogFull)?;
+    Ok(RecoveredLog {
+        current,
+        segment_id: tail_id,
+        segment_base,
+        next_sequence,
+    })
+}
+
+fn open_tail(
+    path: &Path,
+    verdict: RecoveryVerdict,
+    segment_base: u64,
+    durable_end: u64,
+) -> Result<(Segment, Option<u64>), WalError> {
     match verdict {
-        RecoveryVerdict::Clean { last_seq, .. } => {
-            let seg = Segment::open(path)?;
-            Ok((seg, last_seq))
+        RecoveryVerdict::Clean { last_seq, .. } => Ok((Segment::open(path)?, last_seq)),
+        RecoveryVerdict::TornTail {
+            truncate_at,
+            last_seq,
+        } => {
+            let mut segment = Segment::open(path)?;
+            segment.set_next_offset(truncate_at)?;
+            Ok((segment, last_seq))
         }
-        RecoveryVerdict::TornTail { truncate_at, last_seq } => {
-            let mut seg = Segment::open(path)?;
-            seg.set_next_offset(truncate_at)?;
-            Ok((seg, last_seq))
+        RecoveryVerdict::MidLogCorruption { offset, seq_id, .. } => {
+            Err(corruption(segment_base, offset, seq_id, durable_end))
         }
-        RecoveryVerdict::MidLogCorruption { offset, seq_id, durable_end } => {
-            Err(WalError::MidLogCorruption {
-                offset,
-                seq_id: seq_id.unwrap_or(0),
-                durable_end,
-            })
-        }
+    }
+}
+
+fn corruption(segment_base: u64, offset: u64, seq_id: Option<u64>, durable_end: u64) -> WalError {
+    match segment_base.checked_add(offset) {
+        Some(offset) => WalError::MidLogCorruption {
+            offset,
+            seq_id: seq_id.unwrap_or(0),
+            durable_end,
+        },
+        None => WalError::LogFull,
     }
 }

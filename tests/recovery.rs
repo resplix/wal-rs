@@ -2,13 +2,16 @@ use std::io::{Seek, SeekFrom, Write};
 
 use wal_rs::frame::Frame;
 use wal_rs::manifest::Manifest;
-use wal_rs::reader::{scan_segment, RecoveryVerdict};
+use wal_rs::reader::{RecoveryVerdict, scan_segment};
 
 use tempfile::TempDir;
 
 fn write_frames(path: &std::path::Path, frames: &[Frame]) {
     let mut f = std::fs::OpenOptions::new()
-        .create(true).write(true).open(path).unwrap();
+        .create(true)
+        .write(true)
+        .open(path)
+        .unwrap();
     let mut buf = Vec::new();
     for frame in frames {
         frame.encode_into(&mut buf);
@@ -35,7 +38,10 @@ fn clean_recovery() {
     m.advance(total).unwrap();
 
     match scan_segment(&seg, &m).unwrap() {
-        RecoveryVerdict::Clean { last_valid_offset, last_seq } => {
+        RecoveryVerdict::Clean {
+            last_valid_offset,
+            last_seq,
+        } => {
             assert_eq!(last_valid_offset, total);
             assert_eq!(last_seq, Some(2));
         }
@@ -63,7 +69,10 @@ fn torn_tail_header() {
     m.advance(good_end).unwrap();
 
     match scan_segment(&seg, &m).unwrap() {
-        RecoveryVerdict::TornTail { truncate_at, last_seq } => {
+        RecoveryVerdict::TornTail {
+            truncate_at,
+            last_seq,
+        } => {
             assert_eq!(truncate_at, good_end);
             assert_eq!(last_seq, Some(1));
         }
@@ -104,7 +113,9 @@ fn mid_log_corruption_fails_closed() {
     let seg = dir.path().join("seg-0.wal");
     let man = dir.path().join("MANIFEST");
 
-    let frames: Vec<_> = (0..5).map(|i| frame(i, format!("p{i}").as_bytes())).collect();
+    let frames: Vec<_> = (0..5)
+        .map(|i| frame(i, format!("p{i}").as_bytes()))
+        .collect();
     write_frames(&seg, &frames);
     let total: u64 = frames.iter().map(|f| f.encoded_len() as u64).sum();
 
@@ -124,7 +135,11 @@ fn mid_log_corruption_fails_closed() {
     f.sync_data().unwrap();
 
     match scan_segment(&seg, &m).unwrap() {
-        RecoveryVerdict::MidLogCorruption { offset, durable_end, .. } => {
+        RecoveryVerdict::MidLogCorruption {
+            offset,
+            durable_end,
+            ..
+        } => {
             assert_eq!(offset, offset_of_frame_2);
             assert_eq!(durable_end, total);
         }
@@ -140,7 +155,10 @@ fn sequence_gap_fails_closed() {
 
     // Gap: seq 0, 1, 5, 6
     let frames = vec![
-        frame(0, b"a"), frame(1, b"b"), frame(5, b"c"), frame(6, b"d"),
+        frame(0, b"a"),
+        frame(1, b"b"),
+        frame(5, b"c"),
+        frame(6, b"d"),
     ];
     write_frames(&seg, &frames);
     let total: u64 = frames.iter().map(|f| f.encoded_len() as u64).sum();

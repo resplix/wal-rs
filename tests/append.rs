@@ -1,8 +1,8 @@
+use wal_rs::reader::{RecoveryVerdict, scan_segment};
 use wal_rs::writer::{AppendOutcome, Writer};
-use wal_rs::reader::{scan_segment, RecoveryVerdict};
-//use wal_rs::recovery::recover_and_open;  
-use wal_rs::manifest::Manifest;
+//use wal_rs::recovery::recover_and_open;
 use tempfile::TempDir;
+use wal_rs::manifest::Manifest;
 
 #[test]
 fn append_sync_recover_round_trip() {

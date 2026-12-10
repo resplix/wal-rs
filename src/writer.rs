@@ -1,109 +1,217 @@
-//! The WAL writer. Owns the current segment and the manifest.
-//! Enforces the fsync ordering from docs/durability.md.
+//! Single-writer segmented WAL and its explicit commit boundary.
 
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
-use crate::frame::Frame;
+use crate::frame::{Frame, HEADER_LEN};
 use crate::manifest::Manifest;
-use crate::segment::{Segment,FrameAppend};
+use crate::recovery::{RecoveredLog, recover_log, segment_ids, segment_path};
+use crate::replay::Replay;
+use crate::segment::{FrameAppend, Segment};
+use crate::sync::create_directory;
+
+/// Default maximum size of a segment after a successful append.
+pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct WriterOptions {
+    pub max_segment_bytes: u64,
+}
+
+impl Default for WriterOptions {
+    fn default() -> Self {
+        Self {
+            max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
+        }
+    }
+}
 
 #[derive(Debug)]
+#[must_use = "check whether the WAL operation reached its durability boundary"]
 pub enum AppendOutcome {
     Durable,
     WrittenNotSynced,
     PartialWrite { bytes_written: usize },
-    SyncFailed { source: std::io::Error },
+    SyncFailed { source: io::Error },
 }
 
 pub struct Writer {
     dir: PathBuf,
     current: Segment,
     manifest: Manifest,
+    segment_id: u64,
+    segment_base: u64,
     next_seq: u64,
+    max_segment_bytes: u64,
     poisoned: bool,
+    _lock: File,
 }
 
 impl Writer {
-    /// Open or create a writer rooted at `dir`. Runs recovery on the
-    /// existing segment before allowing appends.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, WalError> {
+        Self::open_with_options(dir, WriterOptions::default())
+    }
+
+    /// Opens a WAL, acquires its exclusive writer lock and runs recovery.
+    pub fn open_with_options(
+        dir: impl AsRef<Path>,
+        options: WriterOptions,
+    ) -> Result<Self, WalError> {
+        if options.max_segment_bytes < HEADER_LEN as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "segment limit must fit a frame header",
+            )
+            .into());
+        }
+
         let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
+        create_directory(&dir)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("LOCK"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(WalError::WriterBusy),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
 
-        let seg_path = dir.join("seg-0.wal");
-        let man_path = dir.join("MANIFEST");
-
-        let manifest = Manifest::open_or_create(&man_path)?;
-
-        let (current, next_seq) = if seg_path.exists() {
-            let (seg, last_seq) = crate::recovery::recover_and_open(&seg_path, &manifest)?;
-            (seg, last_seq.map(|s| s + 1).unwrap_or(0))
-        } else {
-            (Segment::create(&seg_path)?, 0)
+        let segments = segment_ids(&dir)?;
+        let manifest_path = dir.join("MANIFEST");
+        let manifest = match Manifest::open(&manifest_path) {
+            Err(WalError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                if !segments.is_empty() {
+                    return Err(WalError::ManifestCorrupt {
+                        reason: "missing manifest for existing segments".into(),
+                    });
+                }
+                Manifest::create(&manifest_path)?
+            }
+            result => result?,
         };
+        let RecoveredLog {
+            current,
+            segment_id,
+            segment_base,
+            next_sequence,
+        } = recover_log(&dir, &segments, &manifest)?;
 
         Ok(Self {
             dir,
             current,
             manifest,
-            next_seq,
+            segment_id,
+            segment_base,
+            next_seq: next_sequence,
+            max_segment_bytes: options.max_segment_bytes,
             poisoned: false,
+            _lock: lock,
         })
     }
 
-    pub fn next_sequence_id(&self) -> u64 { self.next_seq }
+    pub fn next_sequence_id(&self) -> u64 {
+        self.next_seq
+    }
+    pub fn durable_end(&self) -> u64 {
+        self.manifest.durable_end()
+    }
 
-    /// Append a frame. Does not sync. Use `sync()` to make it durable.
-pub fn append(&mut self, payload: Vec<u8>) -> Result<AppendOutcome, WalError> {
-    if self.poisoned {
-        return Err(WalError::Poisoned {
-            reason: "writer poisoned by prior failure".into(),
-        });
+    /// Streams the prefix confirmed by the manifest, excluding pending appends.
+    pub fn replay(&self) -> Replay<'_> {
+        Replay::new(&self.dir, self.segment_id, self.durable_end())
     }
-    let frame = Frame::new(self.next_seq, payload)?;
-    match self.current.append_frame(&frame)? {
-        FrameAppend::Complete { .. } => {
-            self.next_seq += 1;
-            Ok(AppendOutcome::WrittenNotSynced)
+
+    /// Appends a frame. Call `sync` before acknowledging it as durable.
+    pub fn append(&mut self, payload: Vec<u8>) -> Result<AppendOutcome, WalError> {
+        self.check_writable()?;
+        let frame = Frame::new(self.next_seq, payload)?;
+        let next_sequence = self.next_seq.checked_add(1).ok_or(WalError::LogFull)?;
+        let size = frame.encoded_len() as u64;
+        if size > self.max_segment_bytes {
+            return Err(WalError::FrameExceedsSegment {
+                size,
+                limit: self.max_segment_bytes,
+            });
         }
-        FrameAppend::Partial { bytes_written, .. } => {
-            self.poisoned = true;
-            Ok(AppendOutcome::PartialWrite { bytes_written })
+        self.end()
+            .and_then(|end| end.checked_add(size))
+            .ok_or(WalError::LogFull)?;
+
+        if size
+            > self
+                .max_segment_bytes
+                .saturating_sub(self.current.next_offset())
+        {
+            if let Err(error) = self.rotate() {
+                return self.fail_io(error);
+            }
+        }
+
+        match self.current.append_frame(&frame)? {
+            FrameAppend::Complete { .. } => {
+                self.next_seq = next_sequence;
+                Ok(AppendOutcome::WrittenNotSynced)
+            }
+            FrameAppend::Partial { bytes_written, .. } => {
+                self.poisoned = true;
+                Ok(AppendOutcome::PartialWrite { bytes_written })
+            }
         }
     }
-}
-    /// Make everything appended so far durable. Enforces the ordering:
-    /// segment fdatasync → manifest update → manifest fdatasync.
+
+    /// Syncs the full pending prefix and publishes the durable watermark.
     pub fn sync(&mut self) -> Result<AppendOutcome, WalError> {
-        if self.poisoned {
-            return Err(WalError::Poisoned { reason: "writer poisoned".into() });
+        self.check_writable()?;
+        let end = self.end().ok_or(WalError::LogFull)?;
+        if end == self.durable_end() {
+            return Ok(AppendOutcome::Durable);
         }
-
-        // Step 2: segment fsync
-        if let Err(e) = self.current.sync() {
-            self.poisoned = true;
-            return Ok(AppendOutcome::SyncFailed {
-                source: match e {
-                    WalError::Io(io) => io,
-                    _ => std::io::Error::other("segment sync failed"),
-                },
-            });
+        if let Err(error) = self
+            .current
+            .sync()
+            .and_then(|()| self.manifest.advance(end))
+        {
+            return self.fail_io(error);
         }
-
-        // Step 4 + 5: manifest update + fsync
-        if let Err(e) = self.manifest.advance(self.current.next_offset()) {
-            self.poisoned = true;
-            return Ok(AppendOutcome::SyncFailed {
-                source: match e {
-                    WalError::Io(io) => io,
-                    _ => std::io::Error::other("manifest sync failed"),
-                },
-            });
-        }
-
         Ok(AppendOutcome::Durable)
     }
 
-    pub fn durable_end(&self) -> u64 { self.manifest.durable_end() }
+    fn check_writable(&self) -> Result<(), WalError> {
+        if self.poisoned {
+            return Err(WalError::Poisoned {
+                reason: "writer poisoned by prior I/O failure".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn end(&self) -> Option<u64> {
+        self.segment_base.checked_add(self.current.next_offset())
+    }
+
+    fn rotate(&mut self) -> Result<(), WalError> {
+        let id = self.segment_id.checked_add(1).ok_or(WalError::LogFull)?;
+        let base = self.end().ok_or(WalError::LogFull)?;
+        // Sync sealed data before publishing a successor. The manifest
+        // advances only when the caller commits the full pending prefix.
+        self.current.sync()?;
+        let segment = Segment::create(segment_path(&self.dir, id))?;
+        self.current = segment;
+        self.segment_id = id;
+        self.segment_base = base;
+        Ok(())
+    }
+
+    fn fail_io(&mut self, error: WalError) -> Result<AppendOutcome, WalError> {
+        self.poisoned = true;
+        match error {
+            WalError::Io(source) => Ok(AppendOutcome::SyncFailed { source }),
+            error => Err(error),
+        }
+    }
 }

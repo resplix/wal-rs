@@ -32,7 +32,9 @@ impl Manifest {
         match Self::open(path) {
             Err(WalError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                 match Self::create(path) {
-                    Err(WalError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => Self::open(path),
+                    Err(WalError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        Self::open(path)
+                    }
                     result => result,
                 }
             }
@@ -59,33 +61,52 @@ impl Manifest {
         let stored_crc = u32::from_le_bytes(buf[16..20].try_into().unwrap());
 
         if magic != MANIFEST_MAGIC {
-            return Err(WalError::ManifestCorrupt { reason: format!("bad magic 0x{magic:08X}") });
+            return Err(WalError::ManifestCorrupt {
+                reason: format!("bad magic 0x{magic:08X}"),
+            });
         }
         if version != MANIFEST_VERSION {
-            return Err(WalError::ManifestCorrupt { reason: format!("unsupported version {version}") });
+            return Err(WalError::ManifestCorrupt {
+                reason: format!("unsupported version {version}"),
+            });
         }
         let computed_crc = crc32c_bare(&buf[..16]);
         if computed_crc != stored_crc {
             return Err(WalError::ManifestCorrupt {
-                reason: format!("CRC mismatch: stored 0x{stored_crc:08X}, computed 0x{computed_crc:08X}"),
+                reason: format!(
+                    "CRC mismatch: stored 0x{stored_crc:08X}, computed 0x{computed_crc:08X}"
+                ),
             });
         }
 
-        Ok(Self { path: path.to_path_buf(), durable_end })
+        Ok(Self {
+            path: path.to_path_buf(),
+            durable_end,
+        })
     }
 
     pub(crate) fn create(path: &Path) -> Result<Self, WalError> {
         write_manifest(path, 0, false)?;
-        Ok(Self { path: path.to_path_buf(), durable_end: 0 })
+        Ok(Self {
+            path: path.to_path_buf(),
+            durable_end: 0,
+        })
     }
 
-    pub fn durable_end(&self) -> u64 { self.durable_end }
-    pub fn path(&self) -> &Path { &self.path }
+    pub fn durable_end(&self) -> u64 {
+        self.durable_end
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 
     /// Publishes a new watermark after the caller has synced its records.
     pub fn advance(&mut self, new_durable_end: u64) -> Result<(), WalError> {
         if new_durable_end < self.durable_end {
-            return Err(WalError::WatermarkRegression { current: self.durable_end, proposed: new_durable_end });
+            return Err(WalError::WatermarkRegression {
+                current: self.durable_end,
+                proposed: new_durable_end,
+            });
         }
         if new_durable_end != self.durable_end {
             write_manifest(&self.path, new_durable_end, true)?;
