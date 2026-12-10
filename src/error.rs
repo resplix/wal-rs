@@ -52,6 +52,10 @@ pub enum WalError {
     #[error("encoded frame size {size} exceeds the segment limit of {limit} bytes")]
     FrameExceedsSegment { size: u64, limit: u64 },
 
+    #[cfg(feature = "sentinel")]
+    #[error("shutdown requested ({signal:?})")]
+    ShutdownRequested { signal: sentinel_io::ShutdownSignal },
+
     #[error("WAL poisoned: {reason}")]
     Poisoned { reason: String },
 
