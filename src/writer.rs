@@ -35,8 +35,13 @@ impl Default for WriterOptions {
 pub enum AppendOutcome {
     Durable,
     WrittenNotSynced,
-    PartialWrite { bytes_written: usize },
-    SyncFailed { source: io::Error },
+    PartialWrite {
+        bytes_written: usize,
+        source: io::Error,
+    },
+    SyncFailed {
+        source: io::Error,
+    },
 }
 
 #[cfg(feature = "sentinel")]
@@ -57,6 +62,8 @@ pub struct Writer {
     max_segment_bytes: u64,
     max_payload_bytes: u32,
     poisoned: bool,
+    #[cfg(feature = "sentinel")]
+    shutdown: Option<sentinel_io::ShutdownSignals>,
     _lock: File,
 }
 
@@ -128,6 +135,8 @@ impl Writer {
             max_segment_bytes: options.max_segment_bytes,
             max_payload_bytes: options.max_payload_bytes,
             poisoned: false,
+            #[cfg(feature = "sentinel")]
+            shutdown: None,
             _lock: lock,
         })
     }
@@ -144,9 +153,26 @@ impl Writer {
         Replay::new(&self.dir, self.segment_id, self.durable_end())
     }
 
+    /// Attaches the application's process-wide signal latch. Pending
+    /// records can still be committed after a shutdown request.
+    #[cfg(feature = "sentinel")]
+    pub fn watch_shutdown(&mut self, signals: sentinel_io::ShutdownSignals) {
+        self.shutdown = Some(signals);
+    }
+
+    /// Returns the latched shutdown request, if one has been received.
+    #[cfg(feature = "sentinel")]
+    pub fn shutdown_requested(&self) -> Option<sentinel_io::ShutdownSignal> {
+        self.shutdown.and_then(|signals| signals.received())
+    }
+
     /// Appends a frame. Call `sync` before acknowledging it as durable.
     pub fn append(&mut self, payload: Vec<u8>) -> Result<AppendOutcome, WalError> {
         self.check_writable()?;
+        #[cfg(feature = "sentinel")]
+        if let Some(signal) = self.shutdown_requested() {
+            return Err(WalError::ShutdownRequested { signal });
+        }
         if payload.len() > self.max_payload_bytes as usize {
             return Err(WalError::PayloadTooLarge {
                 size: payload.len(),
@@ -180,9 +206,16 @@ impl Writer {
                 self.next_seq = next_sequence;
                 Ok(AppendOutcome::WrittenNotSynced)
             }
-            FrameAppend::Partial { bytes_written, .. } => {
+            FrameAppend::Partial {
+                bytes_written,
+                source,
+                ..
+            } => {
                 self.poisoned = true;
-                Ok(AppendOutcome::PartialWrite { bytes_written })
+                Ok(AppendOutcome::PartialWrite {
+                    bytes_written,
+                    source,
+                })
             }
         }
     }
@@ -255,5 +288,26 @@ impl Writer {
             WalError::Io(source) => Ok(AppendOutcome::SyncFailed { source }),
             error => Err(error),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_returns_the_storage_error_and_poisons_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = Writer::open(dir.path()).unwrap();
+        writer.current = Segment::open("/dev/full").unwrap();
+
+        let outcome = writer.append(b"record".to_vec()).unwrap();
+        assert!(
+            matches!(outcome, AppendOutcome::PartialWrite { bytes_written: 0, source }
+            if source.kind() == io::ErrorKind::StorageFull)
+        );
+        assert_eq!(writer.durable_end(), 0);
+        assert_eq!(writer.next_sequence_id(), 0);
+        assert!(matches!(writer.sync(), Err(WalError::Poisoned { .. })));
     }
 }
