@@ -1,7 +1,7 @@
 //! One appendable WAL segment file.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, IoSlice, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
@@ -81,26 +81,26 @@ impl Segment {
             .ok_or(WalError::LogFull)?;
 
         let header = frame.header_bytes();
+        let mut buffers = [IoSlice::new(&header), IoSlice::new(&frame.payload)];
+        let mut remaining = buffers.as_mut_slice();
         let mut bytes_written = 0;
-        for mut remaining in [header.as_slice(), frame.payload.as_slice()] {
-            while !remaining.is_empty() {
-                let error = match self.file.write(remaining) {
-                    Ok(0) => io::Error::new(io::ErrorKind::WriteZero, "write returned zero"),
-                    Ok(written) => {
-                        bytes_written += written;
-                        remaining = &remaining[written..];
-                        continue;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => error,
-                };
-                self.poisoned = true;
-                return Ok(FrameAppend::Partial {
-                    start_offset,
-                    bytes_written,
-                    source: error,
-                });
-            }
+        while bytes_written < frame.encoded_len() {
+            let error = match self.file.write_vectored(remaining) {
+                Ok(0) => io::Error::new(io::ErrorKind::WriteZero, "write returned zero"),
+                Ok(written) => {
+                    bytes_written += written;
+                    IoSlice::advance_slices(&mut remaining, written);
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => error,
+            };
+            self.poisoned = true;
+            return Ok(FrameAppend::Partial {
+                start_offset,
+                bytes_written,
+                source: error,
+            });
         }
 
         self.next_offset = end;
