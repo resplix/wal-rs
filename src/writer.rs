@@ -166,14 +166,13 @@ impl Writer {
             .and_then(|end| end.checked_add(size))
             .ok_or(WalError::LogFull)?;
 
-        if size
-            > self
-                .max_segment_bytes
-                .saturating_sub(self.current.next_offset())
+        let remaining = self
+            .max_segment_bytes
+            .saturating_sub(self.current.next_offset());
+        if size > remaining
+            && let Err(error) = self.rotate()
         {
-            if let Err(error) = self.rotate() {
-                return self.fail_io(error);
-            }
+            return self.fail_io(error);
         }
 
         match self.current.append_frame(&frame)? {
