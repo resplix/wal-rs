@@ -13,10 +13,12 @@ default = ["crc32c"]
 # Compatibility feature names. Every build uses the WAL format's CRC32C.
 crc32c = []
 legacy-crc32 = []
+sentinel = ["dep:sentinel_io"]
 
 [dependencies]
 crc32c = "0.6"
 thiserror = "1.0"
+sentinel_io = { package = "resplix-sentinel-io", version = "1", optional = true }
 
 tempfile = "3"
 
