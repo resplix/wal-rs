@@ -43,6 +43,45 @@ New frames use CRC32C over the sequence, payload length, and payload. Existing p
 
 Enable the `sentinel` feature to time commits with `resplix-sentinel-io`. Once the WAL has pending records, `Writer::sync_observed(&StorageProbe)` returns the original WAL outcome and an optional Sentinel storage event. An event can be logged or exported independently of the acknowledgement decision.
 
+### Shutdown and memory pressure
+
+A CLI can install Sentinel's process-wide signal handlers at startup and
+attach the latch with `Writer::watch_shutdown`. Subsequent appends return
+`WalError::ShutdownRequested` once the writer observes the latch. An append
+already in progress can finish. Stop intake, wait for in-flight work, then
+call `sync()` or `sync_observed()` to commit accepted records. Applications
+that already own signal handling can coordinate the same final sync directly.
+
+```no_run
+# #[cfg(feature = "sentinel")]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use wal_rs::{AppendOutcome, Writer, sentinel::{MemoryProbe, ShutdownSignals}};
+
+let mut wal = Writer::open("./checkpoints")?;
+wal.watch_shutdown(ShutdownSignals::install()?);
+
+let memory = MemoryProbe::new(Some(10.0), Some(5.0))?;
+// Poll at a batch boundary, before requesting more work.
+let stop_intake = wal.shutdown_requested().is_some() || memory.poll()?.is_some();
+if stop_intake {
+    match wal.sync()? {
+        AppendOutcome::Durable => { /* Acknowledge accepted records. */ }
+        outcome => return Err(std::io::Error::other(format!("final sync failed: {outcome:?}")).into()),
+    }
+}
+# Ok(())
+# }
+# #[cfg(not(feature = "sentinel"))]
+# fn main() {}
+```
+
+Memory pressure can stall a worker, cause allocations to fail, or lead to an
+OOM kill. Treat a Sentinel memory event as a reason to throttle or pause
+intake. Diagnose a write failure using the actual `io::Error` carried by
+`PartialWrite` or `SyncFailed`. A recoverable frame-buffer allocation failure
+during scan or replay returns `OutOfMemory` and preserves the log. An OOM kill
+requires ordinary crash recovery.
+
 ## Validation
 
 Run `cargo test --all-features` and `cargo clippy --all-targets --all-features -- -D warnings`. Use a local filesystem whose file and metadata sync operations meet the durability assumptions described in the contract. Filesystem power-loss validation and Rust/Go wire compatibility remain release work.
