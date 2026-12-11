@@ -1,0 +1,174 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    path::Path,
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    thread,
+    time::{Duration, Instant},
+};
+
+use resplix_backup_relay::{
+    BackupIdentity, Config, RelayError, RestoreFile, RestoreSink, relay_backup,
+};
+use tempfile::tempdir;
+use wal_rs::HEADER_LEN;
+
+const CHUNK: usize = 128;
+const LIMIT: u64 = 2 * (CHUNK + HEADER_LEN) as u64;
+
+fn settings() -> Config {
+    Config {
+        chunk_bytes: CHUNK as u32,
+        relay_bytes: LIMIT,
+        destination_bytes: LIMIT,
+        minimum_free_bytes: 0,
+    }
+}
+
+fn open_restore(path: &Path) -> RestoreFile {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    RestoreFile::new(file, b"test-restore".to_vec())
+}
+
+struct Interrupted {
+    file: RestoreFile,
+    fail_after_write: bool,
+    gate: Option<(SyncSender<()>, Receiver<()>)>,
+}
+
+impl RestoreSink for Interrupted {
+    fn job_key(&self) -> &[u8] {
+        self.file.job_key()
+    }
+
+    fn resume(&mut self, durable_bytes: u64) -> io::Result<()> {
+        self.file.resume(durable_bytes)
+    }
+
+    fn write_durable(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if let Some((ready, proceed)) = self.gate.take() {
+            ready.send(()).unwrap();
+            proceed.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+        self.file.write_durable(offset, bytes)?;
+        if self.fail_after_write && offset == CHUNK as u64 {
+            return Err(io::Error::other(
+                "interrupted after writing an uncheckpointed chunk",
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, identity: BackupIdentity) -> io::Result<()> {
+        self.file.finish(identity)
+    }
+}
+
+fn data() -> Vec<u8> {
+    (0..CHUNK * 36 + 19)
+        .map(|index| (index % 251) as u8)
+        .collect()
+}
+
+fn retained_bytes(dir: &Path) -> u64 {
+    fs::read_dir(dir.join("chunks"))
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            (entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "wal"))
+            .then(|| entry.metadata().ok().map(|metadata| metadata.len()))
+            .flatten()
+        })
+        .sum()
+}
+
+#[test]
+fn a_stalled_restore_worker_fills_both_spools_and_resumes_in_order() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let relay = root.path().join("relay");
+    let destination = root.path().join("destination");
+    let target = root.path().join("target");
+    let data = data();
+    fs::write(&source, &data).unwrap();
+    let (ready, working) = sync_channel(0);
+    let (release, proceed) = sync_channel(1);
+    let mut sink = Interrupted {
+        file: open_restore(&target),
+        fail_after_write: false,
+        gate: Some((ready, proceed)),
+    };
+
+    thread::scope(|scope| {
+        let worker =
+            scope.spawn(|| relay_backup(&source, &relay, &destination, settings(), &mut sink));
+        working.recv_timeout(Duration::from_secs(10)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let observation = loop {
+            let observed = (retained_bytes(&relay), retained_bytes(&destination));
+            if observed == (LIMIT, LIMIT) || Instant::now() >= deadline {
+                break observed;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        release.send(()).unwrap();
+        assert_eq!(observation, (LIMIT, LIMIT));
+        worker.join().unwrap().unwrap();
+    });
+    assert_eq!(fs::read(target).unwrap(), data);
+    assert_eq!(retained_bytes(&relay), 0);
+    assert_eq!(retained_bytes(&destination), 0);
+}
+
+#[test]
+fn retry_rewrites_an_uncheckpointed_target_range_and_rejects_a_changed_source() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let relay = root.path().join("relay");
+    let destination = root.path().join("destination");
+    let target = root.path().join("target");
+    let original = data();
+    fs::write(&source, &original).unwrap();
+    let mut sink = Interrupted {
+        file: open_restore(&target),
+        fail_after_write: true,
+        gate: None,
+    };
+
+    let error = relay_backup(&source, &relay, &destination, settings(), &mut sink).unwrap_err();
+    assert!(
+        matches!(error, RelayError::Io(source) if source.to_string().contains("uncheckpointed"))
+    );
+    assert_eq!(
+        File::open(&target).unwrap().metadata().unwrap().len(),
+        (2 * CHUNK) as u64
+    );
+    drop(sink);
+
+    let mut changed = original.clone();
+    changed[0] ^= 1;
+    fs::write(&source, &changed).unwrap();
+    let mut sink = open_restore(&target);
+    assert!(matches!(
+        relay_backup(&source, &relay, &destination, settings(), &mut sink),
+        Err(RelayError::State(_))
+    ));
+    fs::write(&source, &original).unwrap();
+
+    let recovered = relay_backup(&source, &relay, &destination, settings(), &mut sink).unwrap();
+    assert_eq!(recovered.bytes, original.len() as u64);
+    assert_eq!(fs::read(target).unwrap(), original);
+    assert_eq!(
+        relay_backup(&source, &relay, &destination, settings(), &mut sink).unwrap(),
+        recovered
+    );
+}
