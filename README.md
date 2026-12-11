@@ -6,7 +6,7 @@ A segmented, append-only write-ahead log for Rust storage and streaming applicat
 
 ```toml
 [dependencies]
-wal_rs = { package = "resplix-wal-rs", version = "0.1" }
+wal_rs = { package = "resplix-wal-rs", version = "0.2" }
 ```
 
 ## Append, commit, and replay
@@ -44,9 +44,9 @@ Append multiple records before calling `sync` to commit them together. Rotation 
 
 Open a spool with `Writer::open_bounded(path, options, max_retained_bytes)`. The cap counts encoded frames, including pending writes. Allow separate disk headroom for filesystem allocation and WAL metadata. Appends return `RetentionFull` before writing when the budget is exhausted. A frame that can never fit returns `FrameExceedsRetention`.
 
-Read confirmed records with `replay_from(sequence)`. After the downstream consumer durably commits a contiguous prefix, call `reclaim_before(next_sequence)` with its exclusive acknowledgement. The writer discards only fully acknowledged, durable segments. If the consumer has caught up, it seals and reclaims the active segment too. Sequence IDs and the absolute byte watermark continue from their previous values even when the spool is empty.
+Read confirmed records with `replay_from(sequence)` and recover the local exclusive receipt boundary with `durable_next_sequence_id()`. After the downstream consumer durably commits a contiguous prefix, call `reclaim_before(next_sequence)` with its exclusive acknowledgement. The writer discards only fully acknowledged, durable segments. If the consumer has caught up, it seals and reclaims the active segment too. Sequence IDs and the absolute byte watermark continue from their previous values even when the spool is empty.
 
-Logs that have reclaimed segments use manifest version 2. Open them with a reader that supports retention. [Recovery and wire format](docs/recovery-model.md).
+Version 0.2 can open existing 0.1 logs. Reclaiming the first segment upgrades that log to manifest version 2, which requires a retention-aware reader. [Recovery and wire format](docs/recovery-model.md).
 
 ## Recovery
 
