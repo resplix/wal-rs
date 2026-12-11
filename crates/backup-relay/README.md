@@ -29,3 +29,17 @@ println!("verified {} restored bytes", backup.bytes);
 ```
 
 The restore worker can submit the same offset again after a failed or interrupted checkpoint. A custom `RestoreSink` must support idempotent positional writes and verify the final backup identity. The archive must remain immutable, and the relay rereads its fingerprint on restart. Both spool paths must be accessible to one process, such as separate locally mounted volumes. Remote receiver protocols and database activation remain the caller's responsibility.
+
+## Embedding a source or restore reader
+
+Implement `BackupSource` to fingerprint an immutable stream and reopen it at a byte offset.
+Use `relay_from_source` with a durable `RestoreSink`, or `relay_with_reader` to pull
+from Rust. The existing `relay_backup` function adapts a regular file.
+
+For a pull restore, prepare the job-owned destination at `durable_offset()`, then
+call `confirm_resume`. For each `next_chunk`, read its declared length, persist the
+bytes at its offset, and call `acknowledge`. The acknowledgement returns after the
+WAL checkpoint persists. A crash before that checkpoint can replay the current
+chunk. Once `next_chunk` returns `None`, fingerprint the complete durable destination
+and submit it with `verify`. EOF describes the byte stream. Successful verification
+describes the restored artifact. Database recovery and activation stay with the caller.

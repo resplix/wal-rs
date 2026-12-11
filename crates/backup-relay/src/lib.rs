@@ -9,6 +9,9 @@ use std::{
     time::Duration,
 };
 
+mod reader;
+
+pub use reader::{RestoreChunk, RestoreReader, relay_with_reader};
 use sentinel_io::DiskSpaceSample;
 use thiserror::Error;
 use wal_rs::{
@@ -55,6 +58,53 @@ pub struct BackupIdentity {
     pub blake3: [u8; 32],
 }
 
+/// An immutable backup that can be reopened at a byte offset.
+pub trait BackupSource: Sync {
+    /// Return the identity of the current source, including on recovery.
+    fn identity(&self) -> io::Result<BackupIdentity>;
+
+    /// Open a new reader at the requested offset in the same immutable byte stream.
+    fn open_at(&self, offset: u64) -> io::Result<Box<dyn Read + '_>>;
+}
+
+/// A completed backup stored in a regular file.
+pub struct BackupFile<'a>(pub &'a Path);
+
+impl BackupFile<'_> {
+    fn open(&self) -> io::Result<File> {
+        let file = File::open(self.0)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "backup source must be a regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+impl BackupSource for BackupFile<'_> {
+    fn identity(&self) -> io::Result<BackupIdentity> {
+        fingerprint(self.open()?)
+    }
+
+    fn open_at(&self, offset: u64) -> io::Result<Box<dyn Read + '_>> {
+        let mut file = self.open()?;
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(Box::new(file))
+    }
+}
+
+/// Fingerprint a complete stream without materializing it in memory.
+pub fn fingerprint(mut reader: impl Read) -> io::Result<BackupIdentity> {
+    let mut digest = blake3::Hasher::new();
+    let bytes = io::copy(&mut reader, &mut digest)?;
+    Ok(BackupIdentity {
+        bytes,
+        blake3: *digest.finalize().as_bytes(),
+    })
+}
+
 /// Destination adapter. Writes and final verification execute on one background worker.
 pub trait RestoreSink: Send {
     /// Stable identity of the restore area. Return a different key for a
@@ -70,6 +120,11 @@ pub trait RestoreSink: Send {
     /// Write the specified range and make it durable before returning. The
     /// same offset can be submitted again after an interrupted checkpoint.
     fn write_durable(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
+
+    /// Observe the persisted checkpoint after a successful durable write.
+    fn checkpointed(&mut self, _durable_bytes: u64) -> io::Result<()> {
+        Ok(())
+    }
 
     /// Verify the complete restore against the backup identity before
     /// activation. This call can be retried after an interruption.
@@ -144,9 +199,7 @@ impl RestoreSink for RestoreFile {
 
     fn finish(&mut self, backup: BackupIdentity) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(0))?;
-        let mut digest = blake3::Hasher::new();
-        let bytes = io::copy(&mut self.file, &mut digest)?;
-        if bytes != backup.bytes || digest.finalize().as_bytes() != &backup.blake3 {
+        if fingerprint(&mut self.file)? != backup {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "restored bytes differ from the source backup",
@@ -168,6 +221,23 @@ pub fn relay_backup(
     config: Config,
     sink: &mut impl RestoreSink,
 ) -> Result<BackupIdentity, RelayError> {
+    relay_from_source(
+        &BackupFile(source),
+        relay_dir,
+        destination_dir,
+        config,
+        sink,
+    )
+}
+
+/// Relay a replayable backup while bounding both durable spools.
+pub fn relay_from_source(
+    source: &impl BackupSource,
+    relay_dir: &Path,
+    destination_dir: &Path,
+    config: Config,
+    sink: &mut impl RestoreSink,
+) -> Result<BackupIdentity, RelayError> {
     let chunk = u64::from(config.chunk_bytes);
     let encoded = chunk + HEADER_LEN as u64;
     if chunk == 0
@@ -180,16 +250,7 @@ pub fn relay_backup(
         return Err(RelayError::State("restore job key must be 1 to 4096 bytes"));
     }
 
-    let mut input = File::open(source)?;
-    if !input.metadata()?.is_file() {
-        return Err(RelayError::State("backup source must be a regular file"));
-    }
-    let mut digest = blake3::Hasher::new();
-    let bytes = io::copy(&mut input, &mut digest)?;
-    let backup = BackupIdentity {
-        bytes,
-        blake3: *digest.finalize().as_bytes(),
-    };
+    let backup = source.identity()?;
     let total = backup.bytes.div_ceil(chunk);
 
     let mut relay = open_spool(relay_dir, config.relay_bytes, config.chunk_bytes)?;
@@ -245,7 +306,7 @@ pub fn relay_backup(
             restore(&shared, &mut checkpoint, sink, chunk, total, backup)
         });
         let sent = pump(
-            &mut input,
+            source,
             &mut relay,
             &shared,
             relay_dir,
@@ -378,7 +439,7 @@ fn room(dir: &Path, reserve: u64, bytes: u64) -> Result<bool, RelayError> {
 }
 
 fn pump(
-    input: &mut File,
+    source: &impl BackupSource,
     relay: &mut Writer,
     shared: &Shared,
     relay_dir: &Path,
@@ -389,6 +450,7 @@ fn pump(
     let chunk = u64::from(config.chunk_bytes);
     let max_encoded = chunk + HEADER_LEN as u64;
     let total = backup.bytes.div_ceil(chunk);
+    let mut input = None;
     loop {
         let mut destination = shared.lock()?;
         let mut progressed = false;
@@ -423,8 +485,13 @@ fn pump(
             {
                 drop(destination);
                 let mut bytes = vec![0; length];
-                input.seek(SeekFrom::Start(offset))?;
-                input.read_exact(&mut bytes)?;
+                if input.is_none() {
+                    input = Some(source.open_at(offset)?);
+                }
+                input
+                    .as_mut()
+                    .expect("backup reader is open")
+                    .read_exact(&mut bytes)?;
                 append(relay, bytes)?;
                 commit_pending(relay)?;
                 continue;
@@ -478,6 +545,7 @@ fn restore(
         }
         sink.write_durable(offset, &frame.payload)?;
         checkpoint.advance(sequence + 1)?;
+        sink.checkpointed(byte_offset(sequence + 1, chunk, backup.bytes)?)?;
         shared.lock()?.journal.reclaim_before(sequence + 1)?;
         shared.changed.notify_all();
     }

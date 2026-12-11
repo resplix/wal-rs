@@ -197,3 +197,104 @@ fn a_fresh_job_preserves_an_existing_nonempty_restore_file() {
     );
     assert_eq!(fs::read(target).unwrap(), b"existing data");
 }
+
+#[test]
+fn pull_consumer_replays_only_the_unacknowledged_tail() -> Result<(), Box<dyn std::error::Error>> {
+    use resplix_backup_relay::{BackupSource, fingerprint, relay_with_reader};
+    use std::{io::Read, sync::Mutex};
+
+    struct Source {
+        bytes: Vec<u8>,
+        opened: Mutex<Vec<u64>>,
+    }
+
+    impl BackupSource for Source {
+        fn identity(&self) -> io::Result<BackupIdentity> {
+            fingerprint(&self.bytes[..])
+        }
+
+        fn open_at(&self, offset: u64) -> io::Result<Box<dyn Read + '_>> {
+            self.opened.lock().unwrap().push(offset);
+            Ok(Box::new(&self.bytes[offset as usize..]))
+        }
+    }
+
+    let root = tempdir()?;
+    let relay = root.path().join("relay");
+    let destination = root.path().join("destination");
+    let source = Source {
+        bytes: data(),
+        opened: Mutex::new(Vec::new()),
+    };
+    let mut restored = Vec::new();
+    let first = relay_with_reader(
+        &source,
+        &relay,
+        &destination,
+        settings(),
+        b"consumer",
+        |reader| {
+            assert_eq!(reader.durable_offset(), 0);
+            reader.confirm_resume()?;
+            let first = reader.next_chunk()?.unwrap();
+            assert_eq!(first.offset, 0);
+            assert!(reader.acknowledge().is_err());
+            let mut bytes = vec![0; first.bytes];
+            reader.read_exact(&mut bytes)?;
+            restored.extend(bytes);
+            assert_eq!(reader.acknowledge()?, CHUNK as u64);
+
+            let second = reader.next_chunk()?.unwrap();
+            assert_eq!(second.offset, CHUNK as u64);
+            let mut bytes = vec![0; second.bytes];
+            reader.read_exact(&mut bytes)?;
+            restored.extend(bytes);
+            Err(io::Error::other("consumer exited before acknowledgement"))
+        },
+    );
+    assert!(
+        first
+            .unwrap_err()
+            .to_string()
+            .contains("before acknowledgement")
+    );
+    assert_eq!(restored.len(), CHUNK * 2);
+
+    assert!(
+        relay_with_reader(&source, &relay, &destination, settings(), b"other", |_| {
+            panic!("different job reached the consumer")
+        })
+        .is_err()
+    );
+
+    let identity = relay_with_reader(
+        &source,
+        &relay,
+        &destination,
+        settings(),
+        b"consumer",
+        |reader| {
+            assert_eq!(reader.durable_offset(), CHUNK as u64);
+            restored.truncate(reader.durable_offset() as usize);
+            reader.confirm_resume()?;
+            while let Some(chunk) = reader.next_chunk()? {
+                assert_eq!(chunk.offset, restored.len() as u64);
+                let mut bytes = vec![0; chunk.bytes];
+                reader.read_exact(&mut bytes)?;
+                restored.extend(bytes);
+                assert_eq!(reader.acknowledge()?, restored.len() as u64);
+            }
+            assert_eq!(reader.read(&mut [0])?, 0);
+            let identity = fingerprint(restored.as_slice())?;
+            assert_eq!(reader.expected_identity(), Some(identity));
+            reader.verify(identity)
+        },
+    )?;
+    assert_eq!(restored, source.bytes);
+    assert_eq!(identity, source.identity()?);
+    let opened = source.opened.lock().unwrap();
+    assert_eq!(opened.len(), 2);
+    assert_eq!(opened[0], 0);
+    assert!(opened[1] >= CHUNK as u64);
+    Ok(())
+}
