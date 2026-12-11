@@ -82,6 +82,13 @@ pub(crate) fn publish_file(path: &Path, bytes: &[u8], replace: bool) -> io::Resu
     }
 }
 
+pub(crate) fn sync_removed_segments(_dir: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    sync_directory(_dir)?;
+    // Recovery ignores deleted prefixes even if an unsynced removal is replayed.
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn sync_directory(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;

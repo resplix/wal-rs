@@ -1,16 +1,17 @@
 //! Single-writer segmented WAL and its explicit commit boundary.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
 use crate::frame::{Frame, HEADER_LEN, MAX_PAYLOAD_LEN};
-use crate::manifest::Manifest;
+use crate::manifest::{LogStart, Manifest};
 use crate::recovery::{RecoveredLog, recover_log, segment_ids, segment_path};
 use crate::replay::Replay;
 use crate::segment::{FrameAppend, Segment};
-use crate::sync::create_directory;
+use crate::sync::{create_directory, sync_removed_segments};
 
 /// Default maximum size of a segment after a successful append.
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
@@ -59,6 +60,8 @@ pub struct Writer {
     segment_id: u64,
     segment_base: u64,
     next_seq: u64,
+    boundaries: VecDeque<LogStart>,
+    max_retained_bytes: Option<u64>,
     max_segment_bytes: u64,
     max_payload_bytes: u32,
     poisoned: bool,
@@ -77,6 +80,30 @@ impl Writer {
         dir: impl AsRef<Path>,
         options: WriterOptions,
     ) -> Result<Self, WalError> {
+        Self::open_inner(dir.as_ref(), options, None)
+    }
+
+    /// Opens a writer with a cap on retained encoded frame bytes.
+    /// The caller supplies disk headroom for filesystem and manifest metadata.
+    pub fn open_bounded(
+        dir: impl AsRef<Path>,
+        options: WriterOptions,
+        max_retained_bytes: u64,
+    ) -> Result<Self, WalError> {
+        if max_retained_bytes < HEADER_LEN as u64 {
+            return Err(WalError::FrameExceedsRetention {
+                size: HEADER_LEN as u64,
+                limit: max_retained_bytes,
+            });
+        }
+        Self::open_inner(dir.as_ref(), options, Some(max_retained_bytes))
+    }
+
+    fn open_inner(
+        dir: &Path,
+        options: WriterOptions,
+        max_retained_bytes: Option<u64>,
+    ) -> Result<Self, WalError> {
         if options.max_payload_bytes > MAX_PAYLOAD_LEN {
             return Err(WalError::PayloadTooLarge {
                 size: options.max_payload_bytes as usize,
@@ -91,7 +118,7 @@ impl Writer {
             .into());
         }
 
-        let dir = dir.as_ref().to_path_buf();
+        let dir = dir.to_path_buf();
         create_directory(&dir)?;
         let lock = OpenOptions::new()
             .read(true)
@@ -118,12 +145,20 @@ impl Writer {
             }
             result => result?,
         };
+        let pivot = segments.partition_point(|id| *id < manifest.start().segment);
         let RecoveredLog {
             current,
             segment_id,
             segment_base,
             next_sequence,
-        } = recover_log(&dir, &segments, &manifest)?;
+            boundaries,
+        } = recover_log(&dir, &segments[pivot..], &manifest)?;
+        if pivot != 0 {
+            for &id in &segments[..pivot] {
+                fs::remove_file(segment_path(&dir, id))?;
+            }
+            sync_removed_segments(&dir)?;
+        }
 
         Ok(Self {
             dir,
@@ -132,6 +167,8 @@ impl Writer {
             segment_id,
             segment_base,
             next_seq: next_sequence,
+            boundaries,
+            max_retained_bytes,
             max_segment_bytes: options.max_segment_bytes,
             max_payload_bytes: options.max_payload_bytes,
             poisoned: false,
@@ -148,9 +185,99 @@ impl Writer {
         self.manifest.durable_end()
     }
 
-    /// Streams the prefix confirmed by the manifest, excluding pending appends.
+    /// First sequence still available to replay.
+    pub fn first_sequence_id(&self) -> u64 {
+        self.manifest.start().sequence
+    }
+
+    /// Encoded bytes kept in segment files, including unsynced frames.
+    pub fn retained_bytes(&self) -> u64 {
+        self.end().expect("validated log offset") - self.manifest.start().offset
+    }
+
+    /// Streams the retained prefix confirmed by the manifest, excluding pending appends.
     pub fn replay(&self) -> Replay<'_> {
-        Replay::new(&self.dir, self.segment_id, self.durable_end())
+        Replay::new(
+            &self.dir,
+            self.manifest.start(),
+            self.segment_id,
+            self.durable_end(),
+        )
+    }
+
+    /// Streams confirmed records at or after an absolute sequence ID.
+    /// Callers can collect a bounded batch and release the writer before I/O.
+    pub fn replay_from(
+        &self,
+        sequence: u64,
+    ) -> Result<impl Iterator<Item = Result<Frame, WalError>> + '_, WalError> {
+        let first = self.manifest.start();
+        if sequence < first.sequence {
+            return Err(WalError::SequenceReclaimed {
+                sequence,
+                first: first.sequence,
+            });
+        }
+        let durable_end = self.durable_end();
+        let index = self.boundaries.partition_point(|boundary| {
+            boundary.sequence <= sequence && boundary.offset <= durable_end
+        });
+        let start = index
+            .checked_sub(1)
+            .map_or(first, |index| self.boundaries[index]);
+        Ok(Replay::new(&self.dir, start, self.segment_id, durable_end)
+            .skip_while(move |frame| matches!(frame, Ok(frame) if frame.sequence_id < sequence)))
+    }
+
+    /// Reclaims complete durable segments whose sequence IDs are below the
+    /// downstream's durably acknowledged exclusive sequence boundary.
+    ///
+    /// Returns the number of encoded bytes reclaimed. An acknowledged prefix
+    /// within a segment remains available until the rest of that segment can
+    /// be reclaimed.
+    pub fn reclaim_before(&mut self, acknowledged: u64) -> Result<u64, WalError> {
+        self.check_writable()?;
+        if acknowledged > self.next_seq {
+            return Err(WalError::InvalidAcknowledgement {
+                acknowledged,
+                next: self.next_seq,
+            });
+        }
+        let result = self.reclaim(acknowledged);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn reclaim(&mut self, acknowledged: u64) -> Result<u64, WalError> {
+        if acknowledged == self.next_seq
+            && self.current.next_offset() != 0
+            && self.end() == Some(self.durable_end())
+        {
+            // Seal even an underfilled tail when the consumer caught up so a
+            // bounded writer can always get space back after draining.
+            self.rotate()?;
+        }
+        let durable_end = self.durable_end();
+        let count = self
+            .boundaries
+            .iter()
+            .take_while(|boundary| {
+                boundary.sequence <= acknowledged && boundary.offset <= durable_end
+            })
+            .count();
+        let Some(target) = count.checked_sub(1).map(|index| self.boundaries[index]) else {
+            return Ok(0);
+        };
+        let previous = self.manifest.start();
+        self.manifest.retain_from(target)?;
+        self.boundaries.drain(..count);
+        for id in previous.segment..target.segment {
+            fs::remove_file(segment_path(&self.dir, id))?;
+        }
+        sync_removed_segments(&self.dir)?;
+        Ok(target.offset - previous.offset)
     }
 
     /// Attaches the application's process-wide signal latch. Pending
@@ -191,6 +318,20 @@ impl Writer {
         self.end()
             .and_then(|end| end.checked_add(size))
             .ok_or(WalError::LogFull)?;
+
+        if let Some(limit) = self.max_retained_bytes {
+            if size > limit {
+                return Err(WalError::FrameExceedsRetention { size, limit });
+            }
+            let retained = self.retained_bytes();
+            if size > limit.saturating_sub(retained) {
+                return Err(WalError::RetentionFull {
+                    retained,
+                    size,
+                    limit,
+                });
+            }
+        }
 
         let remaining = self
             .max_segment_bytes
@@ -279,6 +420,11 @@ impl Writer {
         self.current = segment;
         self.segment_id = id;
         self.segment_base = base;
+        self.boundaries.push_back(LogStart {
+            segment: id,
+            offset: base,
+            sequence: self.next_seq,
+        });
         Ok(())
     }
 

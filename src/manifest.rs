@@ -1,6 +1,6 @@
 //! Durable watermark manifest.
 //!
-//! 20-byte fixed layout, overwritten in place on every sync.
+//! Published atomically on every sync. Untrimmed logs keep the original layout.
 //! See docs/recovery-model.md for why the manifest exists and why
 //! fsync ordering matters.
 
@@ -15,11 +15,21 @@ use crate::sync::publish_file;
 pub const MANIFEST_MAGIC: u32 = 0x5253_4D4E;
 pub const MANIFEST_VERSION: u32 = 1;
 pub const MANIFEST_LEN: usize = 20;
+const RETAINED_VERSION: u32 = 2;
+const RETAINED_LEN: usize = 44;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LogStart {
+    pub segment: u64,
+    pub offset: u64,
+    pub sequence: u64,
+}
 
 #[derive(Debug)]
 pub struct Manifest {
     path: PathBuf,
     durable_end: u64,
+    start: LogStart,
 }
 
 impl Manifest {
@@ -47,49 +57,60 @@ impl Manifest {
         let path = path.as_ref();
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
-        if len != MANIFEST_LEN as u64 {
-            return Err(WalError::ManifestCorrupt {
-                reason: format!("wrong length: expected {MANIFEST_LEN} bytes, got {len}"),
-            });
-        }
-
-        let mut buf = [0u8; MANIFEST_LEN];
-        file.read_exact(&mut buf)?;
+        let len = match len {
+            20 => MANIFEST_LEN,
+            44 => RETAINED_LEN,
+            other => return Err(corrupt(format!("unsupported manifest length {other}"))),
+        };
+        let mut buf = [0u8; RETAINED_LEN];
+        file.read_exact(&mut buf[..len])?;
         let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
         let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-        let durable_end = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        let stored_crc = u32::from_le_bytes(buf[16..20].try_into().unwrap());
-
+        let durable_end = u64_at(&buf, 8);
         if magic != MANIFEST_MAGIC {
-            return Err(WalError::ManifestCorrupt {
-                reason: format!("bad magic 0x{magic:08X}"),
-            });
+            return Err(corrupt(format!("bad magic 0x{magic:08X}")));
         }
-        if version != MANIFEST_VERSION {
-            return Err(WalError::ManifestCorrupt {
-                reason: format!("unsupported version {version}"),
-            });
-        }
-        let computed_crc = crc32c_bare(&buf[..16]);
+        let start = match (version, len) {
+            (MANIFEST_VERSION, MANIFEST_LEN) => LogStart::default(),
+            (RETAINED_VERSION, RETAINED_LEN) => LogStart {
+                segment: u64_at(&buf, 16),
+                offset: u64_at(&buf, 24),
+                sequence: u64_at(&buf, 32),
+            },
+            _ => {
+                return Err(corrupt(format!(
+                    "incompatible version {version} and length {len}"
+                )));
+            }
+        };
+        let stored_crc = u32::from_le_bytes(buf[len - 4..len].try_into().unwrap());
+        let computed_crc = crc32c_bare(&buf[..len - 4]);
         if computed_crc != stored_crc {
-            return Err(WalError::ManifestCorrupt {
-                reason: format!(
-                    "CRC mismatch: stored 0x{stored_crc:08X}, computed 0x{computed_crc:08X}"
-                ),
-            });
+            return Err(corrupt(format!(
+                "CRC mismatch: stored 0x{stored_crc:08X}, computed 0x{computed_crc:08X}"
+            )));
         }
-
+        if version == RETAINED_VERSION
+            && (start.segment == 0
+                || start.sequence < start.segment
+                || start.sequence > start.offset / crate::frame::HEADER_LEN as u64
+                || start.offset > durable_end)
+        {
+            return Err(corrupt("invalid retained origin".into()));
+        }
         Ok(Self {
             path: path.to_path_buf(),
             durable_end,
+            start,
         })
     }
 
     pub(crate) fn create(path: &Path) -> Result<Self, WalError> {
-        write_manifest(path, 0, false)?;
+        write_manifest(path, 0, LogStart::default(), false)?;
         Ok(Self {
             path: path.to_path_buf(),
             durable_end: 0,
+            start: LogStart::default(),
         })
     }
 
@@ -109,21 +130,47 @@ impl Manifest {
             });
         }
         if new_durable_end != self.durable_end {
-            write_manifest(&self.path, new_durable_end, true)?;
+            write_manifest(&self.path, new_durable_end, self.start, true)?;
             self.durable_end = new_durable_end;
         }
         Ok(())
     }
+
+    pub(crate) fn start(&self) -> LogStart {
+        self.start
+    }
+
+    pub(crate) fn retain_from(&mut self, start: LogStart) -> Result<(), WalError> {
+        write_manifest(&self.path, self.durable_end, start, true)?;
+        self.start = start;
+        Ok(())
+    }
 }
 
-fn write_manifest(path: &Path, durable_end: u64, replace: bool) -> io::Result<()> {
-    let mut buf = [0u8; MANIFEST_LEN];
+fn corrupt(reason: String) -> WalError {
+    WalError::ManifestCorrupt { reason }
+}
+
+fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+fn write_manifest(path: &Path, durable_end: u64, start: LogStart, replace: bool) -> io::Result<()> {
+    let mut buf = [0u8; RETAINED_LEN];
     buf[0..4].copy_from_slice(&MANIFEST_MAGIC.to_le_bytes());
-    buf[4..8].copy_from_slice(&MANIFEST_VERSION.to_le_bytes());
     buf[8..16].copy_from_slice(&durable_end.to_le_bytes());
-    let crc = crc32c_bare(&buf[..16]);
-    buf[16..20].copy_from_slice(&crc.to_le_bytes());
-    publish_file(path, &buf, replace)
+    let (version, len) = if start.segment == 0 {
+        (MANIFEST_VERSION, MANIFEST_LEN)
+    } else {
+        buf[16..24].copy_from_slice(&start.segment.to_le_bytes());
+        buf[24..32].copy_from_slice(&start.offset.to_le_bytes());
+        buf[32..40].copy_from_slice(&start.sequence.to_le_bytes());
+        (RETAINED_VERSION, RETAINED_LEN)
+    };
+    buf[4..8].copy_from_slice(&version.to_le_bytes());
+    let crc = crc32c_bare(&buf[..len - 4]);
+    buf[len - 4..len].copy_from_slice(&crc.to_le_bytes());
+    publish_file(path, &buf[..len], replace)
 }
 
 #[cfg(test)]

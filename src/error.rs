@@ -52,6 +52,24 @@ pub enum WalError {
     #[error("encoded frame size {size} exceeds the segment limit of {limit} bytes")]
     FrameExceedsSegment { size: u64, limit: u64 },
 
+    #[error("retention limit of {limit} bytes cannot fit an encoded frame of {size} bytes")]
+    FrameExceedsRetention { size: u64, limit: u64 },
+
+    #[error(
+        "retention limit of {limit} bytes reached with {retained} bytes retained and {size} bytes requested"
+    )]
+    RetentionFull {
+        retained: u64,
+        size: u64,
+        limit: u64,
+    },
+
+    #[error("acknowledged sequence boundary {acknowledged} exceeds next sequence {next}")]
+    InvalidAcknowledgement { acknowledged: u64, next: u64 },
+
+    #[error("sequence {sequence} was reclaimed; the first retained sequence is {first}")]
+    SequenceReclaimed { sequence: u64, first: u64 },
+
     #[cfg(feature = "sentinel")]
     #[error("shutdown requested ({signal:?})")]
     ShutdownRequested { signal: sentinel_io::ShutdownSignal },

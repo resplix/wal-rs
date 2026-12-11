@@ -1,10 +1,11 @@
 //! Validates the durable prefix and repairs a torn active segment.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use crate::error::WalError;
-use crate::manifest::Manifest;
+use crate::manifest::{LogStart, Manifest};
 use crate::reader::{RecoveryVerdict, scan_file};
 use crate::segment::Segment;
 
@@ -46,13 +47,6 @@ pub(crate) fn segment_ids(dir: &Path) -> Result<Vec<u64>, WalError> {
         ids.push(id);
     }
     ids.sort_unstable();
-    for (expected, &id) in ids.iter().enumerate() {
-        if id != expected as u64 {
-            return Err(WalError::SegmentLayout(format!(
-                "expected seg-{expected}.wal, found seg-{id}.wal"
-            )));
-        }
-    }
     Ok(ids)
 }
 
@@ -61,6 +55,7 @@ pub(crate) struct RecoveredLog {
     pub segment_id: u64,
     pub segment_base: u64,
     pub next_sequence: u64,
+    pub boundaries: VecDeque<LogStart>,
 }
 
 pub(crate) fn recover_log(
@@ -69,8 +64,21 @@ pub(crate) fn recover_log(
     manifest: &Manifest,
 ) -> Result<RecoveredLog, WalError> {
     let durable_end = manifest.durable_end();
+    let start = manifest.start();
+    let mut boundaries = VecDeque::new();
+    for (index, &id) in ids.iter().enumerate() {
+        let expected = start
+            .segment
+            .checked_add(index as u64)
+            .ok_or(WalError::LogFull)?;
+        if id != expected {
+            return Err(WalError::SegmentLayout(format!(
+                "expected seg-{expected}.wal, found seg-{id}.wal"
+            )));
+        }
+    }
     let Some((&tail_id, sealed_ids)) = ids.split_last() else {
-        if durable_end != 0 {
+        if durable_end != 0 || start.segment != 0 {
             return Err(WalError::SegmentLayout(
                 "manifest references missing segments".into(),
             ));
@@ -80,10 +88,11 @@ pub(crate) fn recover_log(
             segment_id: 0,
             segment_base: 0,
             next_sequence: 0,
+            boundaries,
         });
     };
-    let mut segment_base = 0_u64;
-    let mut next_sequence = 0;
+    let mut segment_base = start.offset;
+    let mut next_sequence = start.sequence;
 
     for &id in sealed_ids {
         let mut file = File::open(segment_path(dir, id))?;
@@ -99,6 +108,11 @@ pub(crate) fn recover_log(
                     .checked_add(last_valid_offset)
                     .ok_or(WalError::LogFull)?;
                 next_sequence = last_seq.checked_add(1).ok_or(WalError::LogFull)?;
+                boundaries.push_back(LogStart {
+                    segment: id.checked_add(1).ok_or(WalError::LogFull)?,
+                    offset: segment_base,
+                    sequence: next_sequence,
+                });
             }
             RecoveryVerdict::MidLogCorruption { offset, seq_id, .. } => {
                 return Err(corruption(segment_base, offset, seq_id, durable_end));
@@ -130,6 +144,7 @@ pub(crate) fn recover_log(
         segment_id: tail_id,
         segment_base,
         next_sequence,
+        boundaries,
     })
 }
 

@@ -7,6 +7,7 @@ use std::path::Path;
 
 use crate::error::WalError;
 use crate::frame::{Frame, HEADER_LEN};
+use crate::manifest::LogStart;
 use crate::recovery::segment_path;
 
 /// Streams durable frames in sequence order. A read or validation error
@@ -22,14 +23,14 @@ pub struct Replay<'a> {
 }
 
 impl<'a> Replay<'a> {
-    pub(crate) fn new(dir: &'a Path, last_segment: u64, durable_end: u64) -> Self {
+    pub(crate) fn new(dir: &'a Path, start: LogStart, last_segment: u64, durable_end: u64) -> Self {
         Self {
             dir,
-            next_segment: 0,
+            next_segment: start.segment,
             last_segment,
-            remaining: durable_end,
+            remaining: durable_end - start.offset,
             durable_end,
-            next_sequence: 0,
+            next_sequence: start.sequence,
             segment: None,
         }
     }
