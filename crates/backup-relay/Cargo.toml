@@ -1,0 +1,17 @@
+[package]
+name = "resplix-backup-relay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+description = "Bounded, crash-resumable backup transport for database restore workers"
+repository = "https://github.com/resplix/wal-rs"
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+blake3 = "1"
+sentinel_io = { package = "resplix-sentinel-io", version = "1" }
+thiserror = "1"
+wal_rs = { package = "resplix-wal-rs", path = "../..", version = "=0.2.0" }
+
+[dev-dependencies]
+tempfile = "3"
