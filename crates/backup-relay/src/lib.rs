@@ -1,7 +1,7 @@
-//! Bounded local transport for immutable backup files and durable restore sinks.
+#![doc = include_str!("../README.md")]
 
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{Condvar, Mutex, MutexGuard},
@@ -12,7 +12,8 @@ use std::{
 use sentinel_io::DiskSpaceSample;
 use thiserror::Error;
 use wal_rs::{
-    AppendOutcome, Frame, HEADER_LEN, MAX_PAYLOAD_LEN, Manifest, WalError, Writer, WriterOptions,
+    AppendOutcome, Frame, HEADER_LEN, MAX_PAYLOAD_LEN, Manifest, Segment, WalError, Writer,
+    WriterOptions,
 };
 
 /// Independent limits for the relay and destination spools.
@@ -60,6 +61,9 @@ pub trait RestoreSink: Send {
     /// different target or restore job.
     fn job_key(&self) -> &[u8];
 
+    /// Prepare a fresh restore area. Called only before its first checkpoint.
+    fn begin(&mut self) -> io::Result<()>;
+
     /// Confirm that previously checkpointed bytes are still present.
     fn resume(&mut self, durable_bytes: u64) -> io::Result<()>;
 
@@ -81,14 +85,40 @@ pub struct RestoreFile {
 }
 
 impl RestoreFile {
-    pub fn new(file: File, key: Vec<u8>) -> Self {
-        Self { file, key }
+    pub fn open(path: &Path) -> Result<Self, RelayError> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(RelayError::State(
+                    "restore destination must be a regular file",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Reuse the WAL's durable creation of an empty file. A
+                // checkpoint must never depend on an unsynced directory entry.
+                Segment::create(path)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let key = path.canonicalize()?.as_os_str().as_encoded_bytes().to_vec();
+        let file = File::options().read(true).write(true).open(path)?;
+        Ok(Self { file, key })
     }
 }
 
 impl RestoreSink for RestoreFile {
     fn job_key(&self) -> &[u8] {
         &self.key
+    }
+
+    fn begin(&mut self) -> io::Result<()> {
+        if self.file.metadata()?.len() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "fresh restore requires an empty file",
+            ));
+        }
+        Ok(())
     }
 
     fn resume(&mut self, durable_bytes: u64) -> io::Result<()> {
@@ -181,8 +211,9 @@ pub fn relay_backup(
     let checkpoint_path = destination_dir.join("RESTORE");
     let mut checkpoint = match Manifest::open(&checkpoint_path) {
         Err(WalError::Io(error))
-            if error.kind() == io::ErrorKind::NotFound && destination.first_sequence_id() == 0 =>
+            if error.kind() == io::ErrorKind::NotFound && destination.next_sequence_id() == 0 =>
         {
+            sink.begin()?;
             Manifest::open_or_create(checkpoint_path)?
         }
         result => result?,
@@ -366,7 +397,8 @@ fn pump(
             return Ok(());
         }
 
-        if let Some(frame) = relay.replay_from(received)?.next().transpose()? {
+        let frame = relay.replay_from(received)?.next().transpose()?;
+        if let Some(frame) = frame {
             let encoded = frame.payload.len() as u64 + HEADER_LEN as u64;
             if encoded
                 <= config

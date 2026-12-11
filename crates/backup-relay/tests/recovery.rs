@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
     path::Path,
     sync::mpsc::{Receiver, SyncSender, sync_channel},
@@ -26,14 +26,7 @@ fn settings() -> Config {
 }
 
 fn open_restore(path: &Path) -> RestoreFile {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
-        .unwrap();
-    RestoreFile::new(file, b"test-restore".to_vec())
+    RestoreFile::open(path).unwrap()
 }
 
 struct Interrupted {
@@ -45,6 +38,10 @@ struct Interrupted {
 impl RestoreSink for Interrupted {
     fn job_key(&self) -> &[u8] {
         self.file.job_key()
+    }
+
+    fn begin(&mut self) -> io::Result<()> {
+        self.file.begin()
     }
 
     fn resume(&mut self, durable_bytes: u64) -> io::Result<()> {
