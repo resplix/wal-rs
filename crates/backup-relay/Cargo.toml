@@ -6,6 +6,7 @@ rust-version = "1.97.1"
 description = "Bounded, crash-resumable backup transport for database restore workers"
 repository = "https://github.com/resplix/wal-rs"
 license = "Apache-2.0 OR MIT"
+readme = "README.md"
 
 [dependencies]
 blake3 = "1"
