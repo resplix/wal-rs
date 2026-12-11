@@ -1,6 +1,6 @@
 # WAL recovery and wire format
 
-The writer discovers consecutive files named `seg-0.wal`, `seg-1.wal`, and so on. Sequence IDs start at zero and increase across segments. The active segment is the file with the highest ID. Recovery scans with a reusable, bounded payload buffer. Replay validates frames again and reads up to the manifest's durable boundary.
+The writer discovers consecutive files named `seg-0.wal`, `seg-1.wal`, and so on. After reclamation, the manifest names the first retained segment. Sequence IDs start at zero and increase across segments. The active segment is the file with the highest ID. Recovery scans with a reusable, bounded payload buffer. Replay validates frames again and reads up to the manifest's durable boundary.
 
 ## Frame encoding
 
@@ -23,7 +23,7 @@ Reference frame for sequence `7` and payload `wal`, in hexadecimal.
 
 ## Manifest encoding
 
-The manifest is a 20-byte file named `MANIFEST`. Its layout remains compatible with existing logs.
+The writer uses the original 20-byte `MANIFEST` layout until the first segment is reclaimed.
 
 | Offset | Bytes | Field |
 | ---: | ---: | --- |
@@ -31,6 +31,17 @@ The manifest is a 20-byte file named `MANIFEST`. Its layout remains compatible w
 | 4 | 4 | Version `1` |
 | 8 | 8 | Exclusive durable byte offset across the log |
 | 16 | 4 | CRC32C over the first 16 bytes |
+
+Version 2 stores the retained origin alongside the durable watermark. The first 16 bytes have the same fields as version 1 with the version set to `2`.
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 16 | 8 | First retained segment ID |
+| 24 | 8 | Absolute offset at the start of that segment |
+| 32 | 8 | First retained sequence ID |
+| 40 | 4 | CRC32C over the first 40 bytes |
+
+A bounded writer checks the frame byte budget before attempting an append. The application supplies the durable acknowledgement and any free-space reserve. The writer publishes the new origin before unlinking any old segments. Recovery validates the retained range, then removes any leftover segment files below the persisted origin. Global offsets and sequence IDs do not reset.
 
 Publication stages a complete manifest in the same directory and replaces the previous manifest after syncing the staging file. Recovery ignores temporary files. An absent manifest with existing segments, an invalid manifest, or a missing segment referenced by the watermark fails closed.
 
