@@ -17,6 +17,6 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo +stable fmt --all -- --check
-      - run: cargo +stable test --all-targets --all-features
-      - run: cargo +stable test --doc --all-features
-      - run: cargo +stable clippy --all-targets --all-features -- -D warnings
+      - run: cargo +stable test --workspace --all-targets --all-features
+      - run: cargo +stable test --workspace --doc --all-features
+      - run: cargo +stable clippy --workspace --all-targets --all-features -- -D warnings
