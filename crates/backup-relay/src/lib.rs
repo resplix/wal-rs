@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{Condvar, Mutex, MutexGuard},
     thread,
@@ -54,7 +54,7 @@ pub struct BackupIdentity {
     pub blake3: [u8; 32],
 }
 
-/// Destination adapter. Calls execute in order on one background worker.
+/// Destination adapter. Writes and final verification execute on one background worker.
 pub trait RestoreSink: Send {
     /// Stable identity of the restore area. Return a different key for a
     /// different target or restore job.
@@ -70,6 +70,60 @@ pub trait RestoreSink: Send {
     /// Verify the complete restore against the backup identity before
     /// activation. This call can be retried after an interruption.
     fn finish(&mut self, backup: BackupIdentity) -> io::Result<()>;
+}
+
+/// A seekable, job-owned file in the target's restore area.
+/// The caller must open a writable file and keep it private until verification
+/// succeeds. The stable key identifies that same restore file across retries.
+pub struct RestoreFile {
+    file: File,
+    key: Vec<u8>,
+}
+
+impl RestoreFile {
+    pub fn new(file: File, key: Vec<u8>) -> Self {
+        Self { file, key }
+    }
+}
+
+impl RestoreSink for RestoreFile {
+    fn job_key(&self) -> &[u8] {
+        &self.key
+    }
+
+    fn resume(&mut self, durable_bytes: u64) -> io::Result<()> {
+        let metadata = self.file.metadata()?;
+        if !metadata.is_file() || metadata.len() < durable_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "restore file is missing confirmed data",
+            ));
+        }
+        if metadata.len() != durable_bytes {
+            self.file.set_len(durable_bytes)?;
+            self.file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn write_durable(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(bytes)?;
+        self.file.sync_all()
+    }
+
+    fn finish(&mut self, backup: BackupIdentity) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut digest = blake3::Hasher::new();
+        let bytes = io::copy(&mut self.file, &mut digest)?;
+        if bytes != backup.bytes || digest.finalize().as_bytes() != &backup.blake3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "restored bytes differ from the source backup",
+            ));
+        }
+        self.file.sync_all()
+    }
 }
 
 /// Relay a completed immutable backup with resumable, bounded intermediates.
@@ -156,9 +210,8 @@ pub fn relay_backup(
     };
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            let result = restore(&shared, &mut checkpoint, sink, chunk, total, backup);
-            shared.stop();
-            result
+            let _stop = StopOnDrop(&shared);
+            restore(&shared, &mut checkpoint, sink, chunk, total, backup)
         });
         let sent = pump(
             &mut input,
@@ -168,7 +221,6 @@ pub fn relay_backup(
             destination_dir,
             config,
             backup,
-            total,
         );
         if sent.is_err() {
             shared.stop();
@@ -202,6 +254,14 @@ impl Shared {
             state.stopped = true;
             self.changed.notify_all();
         }
+    }
+}
+
+struct StopOnDrop<'a>(&'a Shared);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
     }
 }
 
@@ -286,7 +346,6 @@ fn room(dir: &Path, reserve: u64, bytes: u64) -> Result<bool, RelayError> {
         >= bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pump(
     input: &mut File,
     relay: &mut Writer,
@@ -295,9 +354,10 @@ fn pump(
     destination_dir: &Path,
     config: Config,
     backup: BackupIdentity,
-    total: u64,
 ) -> Result<(), RelayError> {
     let chunk = u64::from(config.chunk_bytes);
+    let max_encoded = chunk + HEADER_LEN as u64;
+    let total = backup.bytes.div_ceil(chunk);
     loop {
         let mut destination = shared.lock()?;
         let mut progressed = false;
@@ -327,11 +387,7 @@ fn pump(
             let (offset, length) = chunk_bounds(next, chunk, backup.bytes)?;
             let encoded = length as u64 + HEADER_LEN as u64;
             if encoded <= config.relay_bytes.saturating_sub(relay.retained_bytes())
-                && room(
-                    relay_dir,
-                    config.minimum_free_bytes,
-                    encoded.saturating_mul(2),
-                )?
+                && room(relay_dir, config.minimum_free_bytes, encoded + max_encoded)?
             {
                 drop(destination);
                 let mut bytes = vec![0; length];
