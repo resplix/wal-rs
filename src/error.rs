@@ -64,7 +64,9 @@ pub enum WalError {
         limit: u64,
     },
 
-    #[error("acknowledged sequence boundary {acknowledged} exceeds next sequence {next}")]
+    #[error(
+        "acknowledged sequence boundary {acknowledged} exceeds durable sequence boundary {next}"
+    )]
     InvalidAcknowledgement { acknowledged: u64, next: u64 },
 
     #[error("sequence {sequence} was reclaimed; the first retained sequence is {first}")]

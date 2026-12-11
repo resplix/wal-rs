@@ -60,6 +60,7 @@ pub struct Writer {
     segment_id: u64,
     segment_base: u64,
     next_seq: u64,
+    durable_next_seq: u64,
     boundaries: VecDeque<LogStart>,
     max_retained_bytes: Option<u64>,
     max_segment_bytes: u64,
@@ -151,6 +152,7 @@ impl Writer {
             segment_id,
             segment_base,
             next_sequence,
+            durable_next_sequence,
             boundaries,
         } = recover_log(&dir, &segments[pivot..], &manifest)?;
         if pivot != 0 {
@@ -167,6 +169,7 @@ impl Writer {
             segment_id,
             segment_base,
             next_seq: next_sequence,
+            durable_next_seq: durable_next_sequence,
             boundaries,
             max_retained_bytes,
             max_segment_bytes: options.max_segment_bytes,
@@ -183,6 +186,12 @@ impl Writer {
     }
     pub fn durable_end(&self) -> u64 {
         self.manifest.durable_end()
+    }
+
+    /// Exclusive sequence boundary confirmed by the manifest.
+    /// Frames beyond this boundary are pending even if they survived recovery.
+    pub fn durable_next_sequence_id(&self) -> u64 {
+        self.durable_next_seq
     }
 
     /// First sequence still available to replay.
@@ -237,10 +246,10 @@ impl Writer {
     /// be reclaimed.
     pub fn reclaim_before(&mut self, acknowledged: u64) -> Result<u64, WalError> {
         self.check_writable()?;
-        if acknowledged > self.next_seq {
+        if acknowledged > self.durable_next_seq {
             return Err(WalError::InvalidAcknowledgement {
                 acknowledged,
-                next: self.next_seq,
+                next: self.durable_next_seq,
             });
         }
         let result = self.reclaim(acknowledged);
@@ -375,6 +384,7 @@ impl Writer {
         {
             return self.fail_io(error);
         }
+        self.durable_next_seq = self.next_seq;
         Ok(AppendOutcome::Durable)
     }
 

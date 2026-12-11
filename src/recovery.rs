@@ -14,7 +14,13 @@ pub fn recover_and_open(
     path: &Path,
     manifest: &Manifest,
 ) -> Result<(Segment, Option<u64>), WalError> {
-    let verdict = scan_file(&mut File::open(path)?, manifest.durable_end(), None, false)?;
+    let verdict = scan_file(
+        &mut File::open(path)?,
+        manifest.durable_end(),
+        None,
+        false,
+        &mut None,
+    )?;
     open_tail(path, verdict, 0, manifest.durable_end())
 }
 
@@ -55,6 +61,7 @@ pub(crate) struct RecoveredLog {
     pub segment_id: u64,
     pub segment_base: u64,
     pub next_sequence: u64,
+    pub durable_next_sequence: u64,
     pub boundaries: VecDeque<LogStart>,
 }
 
@@ -88,18 +95,26 @@ pub(crate) fn recover_log(
             segment_id: 0,
             segment_base: 0,
             next_sequence: 0,
+            durable_next_sequence: 0,
             boundaries,
         });
     };
     let mut segment_base = start.offset;
     let mut next_sequence = start.sequence;
+    let mut last_durable = None;
 
     for &id in sealed_ids {
         let mut file = File::open(segment_path(dir, id))?;
         let local_watermark = durable_end
             .saturating_sub(segment_base)
             .min(file.metadata()?.len());
-        match scan_file(&mut file, local_watermark, Some(next_sequence), true)? {
+        match scan_file(
+            &mut file,
+            local_watermark,
+            Some(next_sequence),
+            true,
+            &mut last_durable,
+        )? {
             RecoveryVerdict::Clean {
                 last_valid_offset,
                 last_seq: Some(last_seq),
@@ -131,6 +146,7 @@ pub(crate) fn recover_log(
         durable_end.saturating_sub(segment_base),
         Some(next_sequence),
         false,
+        &mut last_durable,
     )?;
     let (current, last_seq) = open_tail(&path, verdict, segment_base, durable_end)?;
     if let Some(sequence) = last_seq {
@@ -144,6 +160,10 @@ pub(crate) fn recover_log(
         segment_id: tail_id,
         segment_base,
         next_sequence,
+        durable_next_sequence: match last_durable {
+            Some(sequence) => sequence.checked_add(1).ok_or(WalError::LogFull)?,
+            None => start.sequence,
+        },
         boundaries,
     })
 }

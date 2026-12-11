@@ -40,7 +40,13 @@ impl<'a> Scanner<'a> {
     }
 
     pub fn scan(&mut self) -> Result<RecoveryVerdict, WalError> {
-        scan_file(self.file, self.manifest.durable_end(), None, false)
+        scan_file(
+            self.file,
+            self.manifest.durable_end(),
+            None,
+            false,
+            &mut None,
+        )
     }
 }
 
@@ -49,6 +55,7 @@ pub(crate) fn scan_file(
     durable_end: u64,
     first_sequence: Option<u64>,
     sealed: bool,
+    last_durable: &mut Option<u64>,
 ) -> Result<RecoveryVerdict, WalError> {
     file.seek(SeekFrom::Start(0))?;
     let file_end = file.metadata()?.len();
@@ -91,6 +98,9 @@ pub(crate) fn scan_file(
             });
         }
 
+        if next_offset <= durable_end {
+            *last_durable = Some(sequence);
+        }
         last_seq = Some(sequence);
         offset = next_offset;
     }
