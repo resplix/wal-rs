@@ -40,9 +40,17 @@ Append multiple records before calling `sync` to commit them together. Rotation 
 
 `Writer::open_with_options` sets the maximum size of newly appended records and the segment size limit. The defaults are a 64 MiB payload limit and a 256 MiB segment limit. Limits for new writes leave existing records readable. `Writer::open` takes an exclusive lock on the directory's `LOCK` file. Keep that file and the segment names intact while a writer is open.
 
+## Bounded retention
+
+Open a spool with `Writer::open_bounded(path, options, max_retained_bytes)`. The cap counts encoded frames, including pending writes. Allow separate disk headroom for filesystem allocation and WAL metadata. Appends return `RetentionFull` before writing when the budget is exhausted. A frame that can never fit returns `FrameExceedsRetention`.
+
+Read confirmed records with `replay_from(sequence)`. After the downstream consumer durably commits a contiguous prefix, call `reclaim_before(next_sequence)` with its exclusive acknowledgement. The writer discards only fully acknowledged, durable segments. If the consumer has caught up, it seals and reclaims the active segment too. Sequence IDs and the absolute byte watermark continue from their previous values even when the spool is empty.
+
+Logs that have reclaimed segments use manifest version 2. Open them with a reader that supports retention. [Recovery and wire format](docs/recovery-model.md).
+
 ## Recovery
 
-Recovery validates records in order, rejects missing or damaged durable data, and truncates a torn suffix of the active segment. Replay streams only the durable prefix. Complete records past the watermark may survive recovery and become durable on a later sync. Plan downstream replay and deduplication around the possibility of an unacknowledged operation having survived.
+Recovery validates records in order, rejects missing or damaged durable data, and truncates a torn suffix of the active segment. Replay streams only the retained durable prefix. Complete records past the watermark may survive recovery and become durable on a later sync. Plan downstream replay and deduplication around the possibility of an unacknowledged operation having survived.
 
 New frames use CRC32C over the sequence, payload length, and payload. Existing payload-only frames remain readable under their original magic. After writing new frames, continue using a reader that supports the new framing. See the [recovery and wire format](docs/recovery-model.md) and [durability contract](docs/durability.md).
 
