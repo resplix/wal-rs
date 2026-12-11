@@ -3,11 +3,13 @@
 The crates.io package is `resplix-wal-rs`. The repository and Rust import are
 `wal-rs` and `wal_rs`, respectively.
 
-The `0.1` series establishes the Rust reference for the
-[record format and recovery rules](recovery-model.md). Use the published
-reference frame and recovery cases to verify the Go implementation in
-both directions. Establish cross-language recovery and filesystem
-power-loss evidence before promoting the format and API to 1.0.
+## Version 0.2.0
+
+- `Writer::open_bounded` caps retained encoded bytes and reports backpressure before writing past the limit.
+- `Writer::replay_from` resumes from an absolute sequence ID. `durable_next_sequence_id` gives the exclusive commit boundary for downstream acknowledgements.
+- `Writer::reclaim_before` releases complete acknowledged segments and preserves sequence IDs across restarts. Logs adopt manifest v2 on their first reclamation. Unreclaimed logs keep the existing format.
+
+The [wire format and recovery rules](recovery-model.md) document both manifest versions. Check cross-language recovery and filesystem power-loss behavior before promoting the format and API to 1.0.
 
 ## Publish from GitHub Actions
 
