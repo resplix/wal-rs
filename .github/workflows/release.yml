@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*.*.*"
+      - "relay-v*.*.*"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -13,6 +14,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_PACKAGE: ${{ startsWith(github.ref_name, 'relay-v') && 'resplix-backup-relay' || 'resplix-wal-rs' }}
 
 permissions:
   contents: read
@@ -34,23 +36,30 @@ jobs:
       - name: Check release tag
         if: github.ref_type == 'tag'
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml").read())["package"]["version"])')
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-            printf 'Tag %s does not match Cargo.toml version %s\n' "$GITHUB_REF_NAME" "$version" >&2
-            exit 1
-          fi
+          cargo +stable metadata --no-deps --locked --format-version 1 | python3 -c '
+          import json, os, sys
+          package = os.environ["RELEASE_PACKAGE"]
+          version = next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == package)
+          prefix = "relay-v" if package == "resplix-backup-relay" else "v"
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != prefix + version:
+              sys.exit(f"{tag} does not match the {package} version {version}")
+          '
 
       - name: Check the minimum supported Rust version
         run: |
-          msrv=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml").read())["package"]["rust-version"])')
+          msrv=$(cargo +stable metadata --no-deps --locked --format-version 1 | python3 -c '
+          import json, os, sys
+          print(next(p["rust_version"] for p in json.load(sys.stdin)["packages"] if p["name"] == os.environ["RELEASE_PACKAGE"]))
+          ')
           rustup toolchain install "$msrv" --profile minimal
-          cargo +"$msrv" test --locked --all-features --all-targets
-      - run: cargo +stable clippy --locked --all-features --all-targets -- -D warnings
-      - run: cargo +stable test --locked --all-features --doc
-      - run: cargo +stable doc --locked --no-deps --all-features
+          cargo +"$msrv" test --package "$RELEASE_PACKAGE" --locked --all-features --all-targets
+      - run: cargo +stable clippy --package "$RELEASE_PACKAGE" --locked --all-features --all-targets -- -D warnings
+      - run: cargo +stable test --package "$RELEASE_PACKAGE" --locked --all-features --doc
+      - run: cargo +stable doc --package "$RELEASE_PACKAGE" --locked --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo +stable publish --dry-run --locked --all-features
+      - run: cargo +stable publish --package "$RELEASE_PACKAGE" --dry-run --locked --all-features
 
   publish:
     name: Publish crate to crates.io
@@ -67,7 +76,7 @@ jobs:
       - name: Upload package
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo +stable publish --locked --all-features
+        run: cargo +stable publish --package "$RELEASE_PACKAGE" --locked --all-features
 
   github-release:
     name: Create GitHub Release

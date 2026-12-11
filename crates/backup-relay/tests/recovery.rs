@@ -163,9 +163,37 @@ fn retry_rewrites_an_uncheckpointed_target_range_and_rejects_a_changed_source() 
 
     let recovered = relay_backup(&source, &relay, &destination, settings(), &mut sink).unwrap();
     assert_eq!(recovered.bytes, original.len() as u64);
-    assert_eq!(fs::read(target).unwrap(), original);
+    assert_eq!(fs::read(&target).unwrap(), original);
     assert_eq!(
         relay_backup(&source, &relay, &destination, settings(), &mut sink).unwrap(),
         recovered
     );
+
+    fs::remove_file(destination.join("RESTORE")).unwrap();
+    assert!(matches!(
+        relay_backup(&source, &relay, &destination, settings(), &mut sink),
+        Err(RelayError::Wal(wal_rs::WalError::Io(error))) if error.kind() == io::ErrorKind::NotFound
+    ));
+    assert_eq!(fs::read(target).unwrap(), original);
+}
+
+#[test]
+fn a_fresh_job_preserves_an_existing_nonempty_restore_file() {
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("target");
+    fs::write(&source, data()).unwrap();
+    fs::write(&target, b"existing data").unwrap();
+    let mut sink = open_restore(&target);
+    let result = relay_backup(
+        &source,
+        &root.path().join("relay"),
+        &root.path().join("destination"),
+        settings(),
+        &mut sink,
+    );
+    assert!(
+        matches!(result, Err(RelayError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(fs::read(target).unwrap(), b"existing data");
 }

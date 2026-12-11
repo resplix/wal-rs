@@ -48,6 +48,8 @@ Read confirmed records with `replay_from(sequence)` and recover the local exclus
 
 Version 0.2 can open existing 0.1 logs. Reclaiming the first segment upgrades that log to manifest version 2, which requires a retention-aware reader. [Recovery and wire format](docs/recovery-model.md).
 
+The [backup relay crate](crates/backup-relay/README.md) uses these APIs to move an immutable backup through two bounded spools into a restore worker.
+
 ## Recovery
 
 Recovery validates records in order, rejects missing or damaged durable data, and truncates a torn suffix of the active segment. Replay streams only the retained durable prefix. Complete records past the watermark may survive recovery and become durable on a later sync. Plan downstream replay and deduplication around the possibility of an unacknowledged operation having survived.

@@ -17,7 +17,7 @@ The [release workflow](../.github/workflows/release.yml) verifies the crate
 on Ubuntu, including the minimum Rust version, all features, docs, and a
 Cargo publish dry run. Regular CI runs platform validation separately.
 
-Push a `vX.Y.Z` tag matching `Cargo.toml` to publish. The publish job uses
+Push a `vX.Y.Z` tag to publish `resplix-wal-rs` or a `relay-vX.Y.Z` tag to publish `resplix-backup-relay`. The version must match the selected package manifest. The publish job uses
 the repository's access to the organization `CARGO_REGISTRY_TOKEN` secret
 and creates the GitHub Release after crates.io accepts the crate.
 
