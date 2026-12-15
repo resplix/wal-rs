@@ -3,6 +3,7 @@ use std::io::{Seek, SeekFrom, Write};
 use wal_rs::frame::Frame;
 use wal_rs::manifest::Manifest;
 use wal_rs::reader::{RecoveryVerdict, scan_segment};
+use wal_rs::{AppendOutcome, Writer, WriterOptions};
 
 use tempfile::TempDir;
 
