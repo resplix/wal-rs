@@ -316,7 +316,10 @@ mod tests {
                 let unacked = reader.next_chunk()?.unwrap();
                 let mut discarded = vec![0u8; unacked.bytes];
                 reader.read_exact(&mut discarded)?;
-                Err(io::Error::new(io::ErrorKind::Interrupted, "simulated crash"))
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated crash",
+                ))
             },
         );
         assert!(first.is_err());
