@@ -244,3 +244,64 @@ fn stale_manifest_is_conservative() {
         v => panic!("expected TornTail (conservative), got {v:?}"),
     }
 }
+
+#[test]
+fn bounded_reclaim_upgrades_manifest_and_preserves_offsets_across_reopen() {
+    let dir = TempDir::new().unwrap();
+    let options = WriterOptions {
+        max_segment_bytes: 64,
+        max_payload_bytes: 32,
+    };
+    let mut writer = Writer::open_bounded(dir.path(), options, 96).unwrap();
+
+    // Two 32-byte frames (20-byte header + 12-byte payload) fill one 64-byte segment.
+    for seq in 0..2 {
+        assert!(matches!(
+            writer.append(vec![seq as u8; 12]).unwrap(),
+            AppendOutcome::WrittenNotSynced
+        ));
+    }
+    assert!(matches!(writer.sync().unwrap(), AppendOutcome::Durable));
+    assert_eq!(writer.retained_bytes(), 64);
+
+    // A third 32-byte frame fits within 96 bytes after rotating, a fourth hits RetentionFull.
+    assert!(matches!(
+        writer.append(vec![2u8; 12]).unwrap(),
+        AppendOutcome::WrittenNotSynced
+    ));
+    assert!(matches!(writer.sync().unwrap(), AppendOutcome::Durable));
+    assert!(matches!(
+        writer.append(vec![3u8; 12]),
+        Err(wal_rs::WalError::RetentionFull { .. })
+    ));
+
+    // Reclaim the caught-up log, sealing the active segment too.
+    let reclaimed = writer.reclaim_before(3).unwrap();
+    assert_eq!(reclaimed, 96);
+    assert_eq!(writer.retained_bytes(), 0);
+    assert_eq!(writer.first_sequence_id(), 3);
+    assert_eq!(writer.durable_next_sequence_id(), 3);
+    drop(writer);
+
+    // Reopen and verify retained origin, Manifest v2 persistence, and sequence continuity.
+    let mut reopened = Writer::open_bounded(dir.path(), options, 96).unwrap();
+    assert_eq!(reopened.first_sequence_id(), 3);
+    assert_eq!(reopened.next_sequence_id(), 3);
+    assert_eq!(reopened.durable_end(), 96);
+    assert!(matches!(
+        reopened.replay_from(0),
+        Err(wal_rs::WalError::SequenceReclaimed {
+            sequence: 0,
+            first: 3
+        })
+    ));
+    assert!(matches!(
+        reopened.append(vec![3u8; 12]).unwrap(),
+        AppendOutcome::WrittenNotSynced
+    ));
+    assert!(matches!(reopened.sync().unwrap(), AppendOutcome::Durable));
+    let frames: Vec<_> = reopened.replay().map(|r| r.unwrap()).collect();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].sequence_id, 3);
+    assert_eq!(frames[0].payload, vec![3u8; 12]);
+}

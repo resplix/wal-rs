@@ -272,3 +272,78 @@ pub fn relay_with_reader(
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::{BackupFile, fingerprint};
+
+    #[test]
+    fn reader_cancels_and_resumes_from_acknowledged_offset() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.bin");
+        let relay_dir = root.path().join("relay");
+        let destination_dir = root.path().join("destination");
+        let payload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        fs::write(&source, &payload).unwrap();
+        let expected = fingerprint(&payload[..]).unwrap();
+        let config = Config {
+            chunk_bytes: 2048,
+            relay_bytes: 4096,
+            destination_bytes: 4096,
+            minimum_free_bytes: 0,
+        };
+
+        let mut restored = Vec::new();
+        let first = relay_with_reader(
+            &BackupFile(&source),
+            &relay_dir,
+            &destination_dir,
+            config,
+            b"reader-job",
+            |reader| {
+                assert_eq!(reader.durable_offset(), 0);
+                reader.confirm_resume()?;
+                let meta = reader.next_chunk()?.unwrap();
+                let mut buf = vec![0u8; meta.bytes];
+                reader.read_exact(&mut buf)?;
+                restored.extend_from_slice(&buf);
+                let next_offset = reader.acknowledge()?;
+                assert_eq!(next_offset, meta.bytes as u64);
+                // Read a second chunk without acknowledging, simulating an interruption.
+                let unacked = reader.next_chunk()?.unwrap();
+                let mut discarded = vec![0u8; unacked.bytes];
+                reader.read_exact(&mut discarded)?;
+                Err(io::Error::new(io::ErrorKind::Interrupted, "simulated crash"))
+            },
+        );
+        assert!(first.is_err());
+
+        let resumed = relay_with_reader(
+            &BackupFile(&source),
+            &relay_dir,
+            &destination_dir,
+            config,
+            b"reader-job",
+            |reader| {
+                assert_eq!(reader.durable_offset(), 2048);
+                restored.truncate(reader.durable_offset() as usize);
+                reader.confirm_resume()?;
+                while let Some(meta) = reader.next_chunk()? {
+                    let mut buf = vec![0u8; meta.bytes];
+                    reader.read_exact(&mut buf)?;
+                    restored.extend_from_slice(&buf);
+                    reader.acknowledge()?;
+                }
+                let actual = fingerprint(&restored[..])?;
+                reader.verify(actual)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(resumed, expected);
+        assert_eq!(restored, payload);
+    }
+}

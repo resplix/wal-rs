@@ -452,28 +452,36 @@ fn pump(
     let total = backup.bytes.div_ceil(chunk);
     let mut input = None;
     loop {
-        let mut destination = shared.lock()?;
         let mut progressed = false;
-        let received = destination.journal.durable_next_sequence_id();
-        if received == total || destination.stopped {
-            return Ok(());
-        }
-
-        let frame = relay.replay_from(received)?.next().transpose()?;
-        if let Some(frame) = frame {
-            let encoded = frame.payload.len() as u64 + HEADER_LEN as u64;
-            if encoded
-                <= config
-                    .destination_bytes
-                    .saturating_sub(destination.journal.retained_bytes())
-                && room(destination_dir, config.minimum_free_bytes, encoded)?
-            {
-                append(&mut destination.journal, frame.payload)?;
-                commit_pending(&mut destination.journal)?;
-                relay.reclaim_before(destination.journal.durable_next_sequence_id())?;
-                progressed = true;
-                shared.changed.notify_all();
+        let mut reclaimed_to = None;
+        let (received, destination_retained) = {
+            let mut destination = shared.lock()?;
+            let received = destination.journal.durable_next_sequence_id();
+            if received == total || destination.stopped {
+                return Ok(());
             }
+
+            let frame = relay.replay_from(received)?.next().transpose()?;
+            if let Some(frame) = frame {
+                let encoded = frame.payload.len() as u64 + HEADER_LEN as u64;
+                if encoded
+                    <= config
+                        .destination_bytes
+                        .saturating_sub(destination.journal.retained_bytes())
+                    && room(destination_dir, config.minimum_free_bytes, encoded)?
+                {
+                    append(&mut destination.journal, frame.payload)?;
+                    commit_pending(&mut destination.journal)?;
+                    reclaimed_to = Some(destination.journal.durable_next_sequence_id());
+                    progressed = true;
+                    shared.changed.notify_all();
+                }
+            }
+            (received, destination.journal.retained_bytes())
+        };
+
+        if let Some(acknowledged) = reclaimed_to {
+            relay.reclaim_before(acknowledged)?;
         }
 
         let next = relay.next_sequence_id();
@@ -483,7 +491,6 @@ fn pump(
             if encoded <= config.relay_bytes.saturating_sub(relay.retained_bytes())
                 && room(relay_dir, config.minimum_free_bytes, encoded + max_encoded)?
             {
-                drop(destination);
                 let mut bytes = vec![0; length];
                 if input.is_none() {
                     input = Some(source.open_at(offset)?);
@@ -498,6 +505,13 @@ fn pump(
             }
         }
         if !progressed {
+            let destination = shared.lock()?;
+            if destination.stopped
+                || destination.journal.durable_next_sequence_id() != received
+                || destination.journal.retained_bytes() != destination_retained
+            {
+                continue;
+            }
             // A timed recheck also resumes intake when another process frees disk space.
             let _ = shared
                 .changed
